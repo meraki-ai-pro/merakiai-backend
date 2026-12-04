@@ -159,8 +159,9 @@ def register_document(
     topic: str | None = None,
     question_formats: list[str] | None = None,
     extra: dict | None = None,
+    initial_status: str = "processing",
 ) -> dict:
-    """Insert the documents row (status 'processing') and return it.
+    """Insert the document and return it. Only playable links start ready.
 
     ``extra`` is for columns only some sources have (a video's media_url).
     """
@@ -179,7 +180,7 @@ def register_document(
         "difficulty": difficulty,
         "version": version,
         "created_by": user_id,
-        "status": "processing",
+        "status": initial_status,
     }
 
     # Written separately so a database that predates
@@ -200,6 +201,8 @@ def register_document(
     try:
         doc_response = supabase.table("documents").insert({**row, **optional}).execute()
     except Exception as exc:  # noqa: BLE001 — columns may not exist yet
+        if extra:
+            raise
         logger.warning(
             "Document insert rejected the mode/publish columns; falling back. "
             "Apply 006_add_mode_aware_publishable_documents.sql: %s",
@@ -411,7 +414,7 @@ async def process_document_background(
         ).execute()
 
 
-async def _index_blocks(supabase, blocks, document_id, filename, course_id, default_mode, difficulty):
+async def _index_blocks(supabase, blocks, document_id, filename, course_id, default_mode, difficulty) -> bool:
     """Chunk, embed and upsert parsed blocks, then mark the document ready."""
     # 4. Chunk parent-child, nothing dropped for being short (CPU bound)
     chunks = await asyncio.to_thread(
@@ -431,7 +434,7 @@ async def _index_blocks(supabase, blocks, document_id, filename, course_id, defa
         supabase.table("documents").update({"status": "failed"}).eq(
             "id", document_id
         ).execute()
-        return
+        return False
 
     # 5. Embed the breadcrumbed text so each vector knows its topic.
     # Done once regardless of how many modes the document serves — the
@@ -476,6 +479,7 @@ async def _index_blocks(supabase, blocks, document_id, filename, course_id, defa
         sum(1 for c in chunks if c.get("has_math")),
         namespace,
     )
+    return True
 
 
 async def process_video_background(
@@ -484,17 +488,36 @@ async def process_video_background(
     course_id: str,
     default_mode: str,
     difficulty: str,
-):
-    """Transcribe a lecture video (uploaded or linked), then index the transcript."""
-    from app.ai.ingestion.video import transcribe, transcript_blocks
+    captions: str | None = None,
+) -> str:
+    """Index supplied captions or transcribe a directly accessible video."""
+    from app.ai.ingestion.video import caption_words, transcribe, transcript_blocks, youtube_video_id
     from app.media.storage_service import COURSE_VIDEOS_BUCKET, signed_url
 
     supabase = get_supabase()
     try:
-        doc = supabase.table("documents").select("storage_path, media_url").eq(
-            "id", document_id
-        ).execute().data[0]
-        if doc.get("media_url"):
+        rows = (
+            supabase.table("documents").select("storage_path, media_url, total_chunks")
+            .eq("id", document_id).eq("course_id", course_id).is_("deleted_at", "null")
+            .execute().data or []
+        )
+        if not rows:
+            return "skipped"
+        doc = rows[0]
+        if youtube_video_id(doc.get("media_url")):
+            # A task from before this change may still be queued. The link
+            # itself is ready to play even without a transcript.
+            if captions is None:
+                supabase.table("documents").update({"status": "ready"}).eq(
+                    "id", document_id
+                ).is_("deleted_at", "null").execute()
+                return "ready"
+            if doc.get("total_chunks"):
+                return "ready"
+            words = caption_words(captions)
+        elif captions is not None:
+            raise ValueError("Caption imports require a YouTube video link.")
+        elif doc.get("media_url"):
             words = await transcribe(link=doc["media_url"])
         else:
             # Long enough for ElevenLabs to fetch a large file.
@@ -502,9 +525,13 @@ async def process_video_background(
             if not url:
                 raise RuntimeError("The uploaded video is not in storage.")
             words = await transcribe(file_url=url)
-        await _index_blocks(
+        indexed = await _index_blocks(
             supabase, transcript_blocks(words), document_id, filename, course_id, default_mode, difficulty
         )
+        return "ready" if indexed else "failed"
     except Exception as e:
         logger.error("Video ingestion failed for %s: %s", document_id, e, exc_info=True)
-        supabase.table("documents").update({"status": "failed"}).eq("id", document_id).execute()
+        supabase.table("documents").update({"status": "failed"}).eq(
+            "id", document_id
+        ).is_("deleted_at", "null").execute()
+        return "failed"

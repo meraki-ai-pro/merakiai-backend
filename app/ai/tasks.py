@@ -657,15 +657,16 @@ def process_ingestion_task(
 @shared_task
 def process_video_ingestion_task(
     document_id: str, filename: str, course_id: str, default_mode: str, difficulty: str,
+    captions: str | None = None,
 ):
-    """Transcribe and index a lecture video. Same queue as documents: it is the
-    same pipeline after the transcript, and the transcription itself is one
-    network call that ElevenLabs makes to fetch the media."""
+    """Index timed captions or transcribe uploaded video on the ingestion queue."""
     from app.ai.ingestion.service import process_video_background
 
     reset_async_supabase()
     try:
-        asyncio.run(process_video_background(document_id, filename, course_id, default_mode, difficulty))
+        result = asyncio.run(
+            process_video_background(document_id, filename, course_id, default_mode, difficulty, captions)
+        )
     except Exception as e:
         # process_video_background records ordinary pipeline failures itself;
         # this catches failures that happen before it can do so.
@@ -673,11 +674,11 @@ def process_video_ingestion_task(
         try:
             get_supabase().table("documents").update({"status": "failed"}).eq(
                 "id", document_id
-            ).execute()
+            ).is_("deleted_at", "null").execute()
         except Exception:  # noqa: BLE001
             logger.exception("Could not record video ingestion failure for %s", document_id)
         return {"document_id": document_id, "status": "failed"}
-    return {"document_id": document_id, "status": "complete"}
+    return {"document_id": document_id, "status": result}
 
 
 # Render tasks deliberately live in app/media/render/tasks.py, not here — see

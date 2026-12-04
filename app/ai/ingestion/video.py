@@ -7,17 +7,18 @@ citation already says where in the video the passage is, and the student-side
 field travels through the retriever for it.
 
 Speech-to-text is ElevenLabs (the key the narration pipeline already holds).
-It fetches the media itself — a signed storage URL for an upload, the page URL
-for a link (YouTube and other hosts are supported) — so a long video never
-passes through the API or the worker.
+It fetches uploaded and directly linked media itself. YouTube playback is
+independent of transcription, and instructors can supply timed captions.
 """
 
 from __future__ import annotations
 
 import asyncio
+import html
 import os
 import re
 from typing import Any, Dict, Iterable, List
+from urllib.parse import parse_qs, urlsplit
 
 from app.ai.ingestion.math_parser import HEADING, PARAGRAPH
 
@@ -35,6 +36,63 @@ PARAGRAPH_SECONDS = 30
 
 HEADING_PREFIX = "Video "
 _SENTENCE_END = re.compile(r"[.?!]$")
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be",
+                 "youtube-nocookie.com", "www.youtube-nocookie.com"}
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+_TIMESTAMP = r"(?:\d{2,3}:)?[0-5]\d:[0-5]\d[.,]\d{3}"
+_CUE = re.compile(rf"^({_TIMESTAMP})[ \t]+-->[ \t]+({_TIMESTAMP})(?:[ \t].*)?$")
+_CUE_TAG = re.compile(r"<[^>]*>")
+
+
+def youtube_video_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        url = urlsplit(raw)
+        if url.scheme != "https" or url.hostname not in YOUTUBE_HOSTS or url.username is not None:
+            return None
+        if url.port not in (None, 443):
+            return None
+    except ValueError:
+        return None
+
+    parts = url.path.strip("/").split("/")
+    if url.hostname in {"youtu.be", "www.youtu.be"} and len(parts) == 1:
+        value = parts[0]
+    elif url.path == "/watch":
+        value = parse_qs(url.query).get("v", [""])[0]
+    elif len(parts) == 2 and parts[0] in {"embed", "shorts", "live"}:
+        value = parts[1]
+    else:
+        return None
+    return value if _VIDEO_ID.fullmatch(value) else None
+
+
+def _cue_seconds(value: str) -> float:
+    *parts, seconds = value.replace(",", ".").split(":")
+    return sum(int(part) * 60 ** n for n, part in enumerate(reversed(parts), 1)) + float(seconds)
+
+
+def caption_words(captions: str) -> list[dict]:
+    """Turn SRT/WebVTT cues into timed text for the video chunker."""
+    cues = []
+    for block in re.split(r"\n[ \t]*\n", captions.replace("\r\n", "\n").replace("\r", "\n")):
+        lines = block.strip().splitlines()
+        if not lines or lines[0].split()[0] in {"WEBVTT", "NOTE", "STYLE", "REGION"}:
+            continue
+        timing_index = 0 if "-->" in lines[0] else 1
+        if timing_index >= len(lines):
+            continue
+        match = _CUE.fullmatch(lines[timing_index].strip())
+        if not match:
+            continue
+        start, end = map(_cue_seconds, match.groups())
+        text = html.unescape(_CUE_TAG.sub("", " ".join(lines[timing_index + 1:]))).strip()
+        if text and end > start:
+            cues.append({"text": text, "start": start, "end": end})
+    if not cues:
+        raise ValueError("The file contains no readable timed captions. Use an SRT or WebVTT file.")
+    return sorted(cues, key=lambda cue: cue["start"])
 
 
 def clock(seconds: float) -> str:
@@ -118,6 +176,7 @@ def watch_url(media_url: str, start_seconds: int) -> str:
     fragment never reaches the server.
     """
     start = max(0, int(start_seconds))
-    if re.match(r"https?://(www\.|m\.)?(youtube\.com|youtu\.be)/", media_url):
-        return f"{media_url}{'&' if '?' in media_url else '?'}t={start}s"
+    video_id = youtube_video_id(media_url)
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}&t={start}s"
     return f"{media_url}#t={start}"

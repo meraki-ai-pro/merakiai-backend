@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
@@ -20,7 +21,7 @@ from app.ai.ingestion.service import (
     parse_target_modes,
     register_document,
 )
-from app.ai.ingestion.video import VIDEO_CONTENT_TYPES
+from app.ai.ingestion.video import VIDEO_CONTENT_TYPES, YOUTUBE_HOSTS, caption_words, youtube_video_id
 from app.ai.rag.visibility import invalidate as invalidate_visibility
 from app.core import audit
 from app.core.auth import assert_course_owner, lecturer_guard
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/courses/{course_id}/knowledge", tags=["Instructor – Knowledge"])
 
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_MAX_CAPTION_BYTES = 512 * 1024
 # Leading bytes each accepted format must actually start with. The extension
 # is caller-supplied; the bytes are not. OOXML formats (.docx, .pptx) are ZIP
 # containers, hence the shared signature.
@@ -80,7 +82,7 @@ class TestQuery(BaseModel):
 _LIST_COLUMNS = (
     "id, title, source_filename, doc_type, default_mode, target_modes, "
     "is_published, topic, difficulty, status, total_chunks, version, "
-    "storage_path, media_url, created_at"
+    "storage_path, media_url, created_at, deleted_at"
 )
 
 
@@ -210,7 +212,8 @@ async def upload_knowledge(
 def add_video(course_id: str, payload: VideoAdd, request: Request, user=Depends(lecturer_guard)):
     """Register a lecture video as course material.
 
-    A link is transcribed straight away. An upload returns a signed upload URL:
+    A YouTube link can be published immediately. Other links are transcribed.
+    A file upload returns a signed upload URL:
     the browser sends the file directly to storage (no 50 MB API cap, nothing
     large through this process), then calls ``/{document_id}/video-uploaded``.
     """
@@ -224,7 +227,14 @@ def add_video(course_id: str, payload: VideoAdd, request: Request, user=Depends(
                 status_code=415,
                 detail=f"Unsupported video type '.{ext}'. Allowed: {', '.join(sorted(VIDEO_CONTENT_TYPES))}",
             )
+    is_youtube = bool(youtube_video_id(payload.link))
     if payload.link:
+        try:
+            host = urlsplit(payload.link).hostname
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Enter a valid HTTPS video URL.") from exc
+        if not host or (host in YOUTUBE_HOSTS and not is_youtube):
+            raise HTTPException(status_code=400, detail="Enter a link to an individual video.")
         # The same link twice indexes the same lecture twice, and deleting one
         # copy then looks like a delete that did not work: the other copy is
         # still cited and still listed for students.
@@ -237,10 +247,11 @@ def add_video(course_id: str, payload: VideoAdd, request: Request, user=Depends(
     try:
         modes = parse_target_modes(",".join(payload.target_modes or []), payload.default_mode)
         doc = register_document(
-            payload.title or payload.filename or payload.link, course_id, "knowledge",
+            payload.title or payload.filename or ("YouTube video" if is_youtube else payload.link), course_id, "knowledge",
             payload.default_mode, payload.difficulty, "1", user["id"],
             target_modes=modes, is_published=payload.is_published, topic=payload.topic,
             extra={"media_url": payload.link} if payload.link else None,
+            initial_status="ready" if is_youtube else "processing",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -251,6 +262,8 @@ def add_video(course_id: str, payload: VideoAdd, request: Request, user=Depends(
         new_values={"link": payload.link, "filename": payload.filename, "target_modes": modes},
         request=request,
     )
+    if is_youtube:
+        return {"document_id": doc["id"], "status": "ready"}
     if payload.link:
         _queue_video(doc)
         return {"document_id": doc["id"], "status": "processing"}
@@ -280,14 +293,17 @@ def video_uploaded(course_id: str, document_id: str, user=Depends(lecturer_guard
     return {"document_id": document_id, "status": "processing"}
 
 
-def _queue_video(doc: dict) -> None:
-    from app.ai.tasks import process_video_ingestion_task
+def _queue_video(doc: dict, captions: str | None = None) -> None:
+    from app.core.celery_app import celery_app
 
     try:
-        process_video_ingestion_task.apply_async(
+        options = {"kwargs": {"captions": captions}, "kwargsrepr": "{'captions': '<redacted>'}"} if captions else {}
+        celery_app.send_task(
+            "app.ai.tasks.process_video_ingestion_task",
             args=[doc["id"], doc["source_filename"], doc["course_id"], doc["default_mode"], doc["difficulty"]],
             queue="ingestion_tasks",
             routing_key="ingestion",
+            **options,
         )
     except Exception as exc:  # noqa: BLE001 — broker availability is external
         logger.exception("Could not queue video ingestion for %s", doc["id"])
@@ -298,6 +314,38 @@ def _queue_video(doc: dict) -> None:
             status_code=503,
             detail="The video was saved, but transcription could not be queued. Retry it shortly.",
         ) from exc
+
+
+@router.post("/{document_id}/captions")
+def add_video_captions(course_id: str, document_id: str, file: UploadFile, user=Depends(lecturer_guard)):
+    """Index instructor-provided captions against the original video link."""
+    assert_course_owner(user, course_id)
+    sb = get_supabase()
+    rows = (
+        sb.table("documents").select("id, source_filename, course_id, default_mode, difficulty, media_url, status, total_chunks")
+        .eq("id", document_id).eq("course_id", course_id).is_("deleted_at", "null").execute().data or []
+    )
+    if not rows or not youtube_video_id(rows[0].get("media_url")):
+        raise HTTPException(status_code=404, detail="YouTube video not found on this course.")
+    doc = rows[0]
+    if doc.get("total_chunks") or doc["status"] == "processing":
+        raise HTTPException(status_code=409, detail="This video already has a transcript or is being indexed.")
+    data = file.file.read(_MAX_CAPTION_BYTES + 1)
+    if len(data) > _MAX_CAPTION_BYTES:
+        raise HTTPException(status_code=413, detail="Caption files must be 512 KB or smaller.")
+    try:
+        captions = data.decode("utf-8-sig")
+        caption_words(captions)
+    except (UnicodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Upload an SRT or WebVTT file with timed captions in UTF-8.") from exc
+    claimed = (
+        sb.table("documents").update({"status": "processing"}).eq("id", document_id)
+        .eq("status", doc["status"]).is_("deleted_at", "null").execute().data
+    )
+    if not claimed:
+        raise HTTPException(status_code=409, detail="This video changed. Refresh and try again.")
+    _queue_video(doc, captions=captions)
+    return {"document_id": document_id, "status": "processing"}
 
 
 @router.post("/{document_id}/retry-video")
@@ -314,7 +362,7 @@ def retry_video(course_id: str, document_id: str, user=Depends(lecturer_guard)):
         sb.table("documents")
         .select(
             "id, source_filename, course_id, default_mode, difficulty, "
-            "storage_path, media_url"
+            "storage_path, media_url, total_chunks"
         )
         .eq("id", document_id)
         .eq("course_id", course_id)
@@ -326,6 +374,8 @@ def retry_video(course_id: str, document_id: str, user=Depends(lecturer_guard)):
         raise HTTPException(status_code=404, detail="Document not found on this course")
 
     doc = rows[0]
+    if youtube_video_id(doc.get("media_url")):
+        raise HTTPException(status_code=409, detail="Upload an SRT or WebVTT caption file to index this YouTube video.")
     if not doc.get("media_url") and not doc.get("storage_path"):
         raise HTTPException(status_code=409, detail="This document has no video to transcribe")
 

@@ -1,9 +1,14 @@
 """Deleting a lecture video removes it for real; a live link cannot be added twice."""
 
+import asyncio
+from io import BytesIO
+
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 
 from app.api.v1.lecturer import knowledge
+from app.api.v1 import render
+from app.ai.ingestion import service
 
 
 class Table:
@@ -23,6 +28,16 @@ class Table:
 
     def eq(self, col, val):
         self.filters.append((col, val))
+        return self
+
+    def is_(self, col, val):
+        assert val == "null"
+        return self.eq(col, None)
+
+    def order(self, *_args, **_kwargs):
+        return self
+
+    def or_(self, _conditions):
         return self
 
     def execute(self):
@@ -67,7 +82,7 @@ def env(monkeypatch):
     return install, purged
 
 
-LINK = "https://www.youtube.com/watch?v=abc"
+LINK = "https://www.youtube.com/watch?v=abcdefghijk"
 
 
 def test_deleting_a_youtube_link_clears_it_and_purges_its_vectors(env):
@@ -109,3 +124,78 @@ def test_a_live_link_cannot_be_added_twice(env):
     with pytest.raises(HTTPException) as e:
         knowledge.add_video("c1", knowledge.VideoAdd(link=LINK), None, {"id": "u"})
     assert e.value.status_code == 409
+
+
+def test_youtube_link_is_a_playable_draft_without_queueing_transcription(env, monkeypatch):
+    install, _ = env
+    install(DB())
+    calls = []
+    monkeypatch.setattr(knowledge, "register_document", lambda *a, **kw: calls.append(kw) or {"id": "draft"})
+    monkeypatch.setattr(knowledge, "_queue_video", lambda *_: pytest.fail("YouTube playback must not wait on transcription"))
+    response = knowledge.add_video("c1", knowledge.VideoAdd(link=LINK), None, {"id": "u"})
+    assert response == {"document_id": "draft", "status": "ready"}
+    assert calls[0]["initial_status"] == "ready"
+    assert calls[0]["is_published"] is False
+    assert calls[0]["extra"] == {"media_url": LINK}
+
+
+def test_caption_upload_claims_the_document_once(env, monkeypatch):
+    install, _ = env
+    db = install(DB(documents=[{
+        "id": "d1", "course_id": "c1", "media_url": LINK, "status": "ready", "total_chunks": 0,
+    }]))
+    queued = []
+    monkeypatch.setattr(knowledge, "_queue_video", lambda doc, captions=None: queued.append((doc["id"], captions)))
+    captions = "WEBVTT\n\n00:01.000 --> 00:02.000\nAn example."
+    upload = UploadFile(BytesIO(captions.encode()), filename="sample.vtt")
+    assert knowledge.add_video_captions("c1", "d1", upload, {"id": "u"})["status"] == "processing"
+    assert queued == [("d1", captions)]
+    assert db.tables["documents"][0]["media_url"] == LINK
+    with pytest.raises(HTTPException) as error:
+        knowledge.add_video_captions("c1", "d1", upload, {"id": "u"})
+    assert error.value.status_code == 409
+
+
+def test_removed_video_is_hidden_from_the_instructor_list(env):
+    install, _ = env
+    install(DB(documents=[
+        {"id": "d1", "course_id": "c1", "media_url": LINK, "deleted_at": None},
+        {"id": "deleted", "course_id": "c1", "deleted_at": "2026-12-04T00:00:00Z"},
+    ]))
+    assert [doc["id"] for doc in knowledge.list_knowledge("c1", {"id": "u"})["documents"]] == ["d1"]
+
+
+def test_library_keeps_published_youtube_playable_without_transcript(env, monkeypatch):
+    install, _ = env
+    db = install(DB(documents=[
+        {"id": "public", "course_id": "c1", "is_published": True, "status": "failed", "media_url": LINK},
+        {"id": "draft", "course_id": "c1", "is_published": False, "status": "ready", "media_url": LINK},
+        {"id": "direct", "course_id": "c1", "is_published": True, "status": "failed", "media_url": "https://example.org/video.mp4"},
+        {"id": "deleted", "course_id": "c1", "is_published": True, "status": "ready", "media_url": LINK, "deleted_at": "past"},
+    ]))
+    monkeypatch.setattr(render, "get_supabase", lambda: db)
+    monkeypatch.setattr(render, "require_enrolment", lambda *_: None)
+    monkeypatch.setattr(render, "video_library", lambda *_: [])
+    assert render.get_video_library("c1", {"id": "u"})["lectures"] == [
+        {"document_id": "public", "title": "Lecture video"},
+    ]
+
+
+def test_worker_indexes_uploaded_captions_without_contacting_elevenlabs(env, monkeypatch):
+    install, _ = env
+    db = install(DB(documents=[{"id": "d1", "course_id": "c1", "media_url": LINK, "total_chunks": 0}]))
+    monkeypatch.setattr(service, "get_supabase", lambda: db)
+
+    async def unexpected_provider_call(**_kwargs):
+        pytest.fail("Caption imports must not call ElevenLabs")
+
+    async def index(_db, blocks, *_args):
+        assert [block["text"] for block in blocks] == ["Video 0:01 – 0:02", "An example."]
+        return True
+
+    monkeypatch.setattr("app.ai.ingestion.video.transcribe", unexpected_provider_call)
+    monkeypatch.setattr(service, "_index_blocks", index)
+    result = asyncio.run(service.process_video_background(
+        "d1", "Lecture", "c1", "learn", "basic", "WEBVTT\n\n00:01.000 --> 00:02.000\nAn example.",
+    ))
+    assert result == "ready"

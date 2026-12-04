@@ -400,22 +400,26 @@ def get_video_library(course_id: str, user=Depends(auth_guard)):
     """Student-facing: every approved concept video on the course (Manim and
     Remotion alike), so a student can watch them outside an answer."""
     require_enrolment(user, course_id)
-    from app.ai.ingestion.video import VIDEO_CONTENT_TYPES
+    from app.ai.ingestion.video import VIDEO_CONTENT_TYPES, youtube_video_id
 
     # Lecture videos the lecturer added as course material (sql/023), opened
     # through /render/watch like a cited one.
     docs = (
         get_supabase().table("documents")
-        .select("id, title, source_filename, media_url, topic, created_at, deleted_at")
-        .eq("course_id", course_id).eq("is_published", True).eq("status", "ready")
+        .select("id, title, source_filename, media_url, topic, status, created_at, deleted_at")
+        .eq("course_id", course_id).eq("is_published", True)
+        .or_("status.eq.ready,media_url.not.is.null").is_("deleted_at", "null")
         .order("created_at", desc=True).execute().data or []
     )
     lectures = [
         {"document_id": d["id"], "title": _lecture_title(d)}
         for d in docs
         if not d.get("deleted_at") and (
-            d.get("media_url")
-            or (d.get("source_filename") or "").rsplit(".", 1)[-1].lower() in VIDEO_CONTENT_TYPES
+            youtube_video_id(d.get("media_url"))
+            or (d["status"] == "ready" and (
+                d.get("media_url")
+                or (d.get("source_filename") or "").rsplit(".", 1)[-1].lower() in VIDEO_CONTENT_TYPES
+            ))
         )
     ]
     return {"videos": video_library(course_id), "lectures": lectures}
