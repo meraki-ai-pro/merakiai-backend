@@ -35,7 +35,7 @@ def list_documents(
     q = sb.table("documents").select(
         "id, title, source_filename, doc_type, default_mode, difficulty, version, status, total_chunks, course_id, created_at, updated_at",
         count="exact",
-    )
+    ).is_("deleted_at", "null")
     if status:
         q = q.eq("status", status)
     if course_id:
@@ -56,7 +56,8 @@ def list_documents(
 def get_document(doc_id: str, _user=Depends(admin_guard)):
     sb = get_supabase()
 
-    doc = sb.table("documents").select("*").eq("id", doc_id).single().execute().data
+    res = sb.table("documents").select("*").eq("id", doc_id).is_("deleted_at", "null").maybe_single().execute()
+    doc = res.data if res else None
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -111,7 +112,7 @@ def update_document(doc_id: str, payload: DocumentUpdatePayload, _user=Depends(a
         raise HTTPException(status_code=400, detail=f"doc_type must be one of {_VALID_DOC_TYPE}")
 
     updates["updated_at"] = "now()"
-    res = sb.table("documents").update(updates).eq("id", doc_id).execute()
+    res = sb.table("documents").update(updates).eq("id", doc_id).is_("deleted_at", "null").execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="Document not found")
     return {"status": "ok", "document": res.data[0]}

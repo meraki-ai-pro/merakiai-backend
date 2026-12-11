@@ -60,7 +60,7 @@ _IMPORT_EXTENSIONS = frozenset({"pdf", "docx"})
 # response long enough to be cut off mid-array.
 _IMPORT_SLICE_CHARS = 18_000
 
-_MIGRATION_HINT = "Exams need database migration 016 (sql/016_udl_round_exams_soft_delete_titles.sql)."
+_MIGRATION_HINT = "Assessments need database migration 016 (sql/016_udl_round_exams_soft_delete_titles.sql)."
 
 
 # ── Schemas ─────────────────────────────────────────────────────────────────
@@ -248,7 +248,7 @@ def check_start_allowed(assessment: dict, now: datetime, extra_time_minutes: int
     if started_at is None and latest is not None and now > latest:
         raise HTTPException(status_code=403, detail=(
             f"The latest start time was {latest.strftime('%Y-%m-%d %H:%M')} UTC. "
-            "There is not enough time left for your full exam duration."
+            "There is not enough time left for your full assessment duration."
         ))
 
 
@@ -762,7 +762,7 @@ def reuse_assessment(assessment_id: str, request: Request, user=Depends(lecturer
     """Copy the paper into a new draft; never copy sittings, audiences or results."""
     source = _load_owned(assessment_id, user)
     if source["kind"] not in EXAM_KINDS:
-        raise HTTPException(status_code=400, detail="Only exams can be reused.")
+        raise HTTPException(status_code=400, detail="Only quizzes, tests and other course assessments can be reused.")
     payload = AssessmentCreate(**{k: source[k] for k in (
         "course_id", "kind", "instructions", "time_limit_minutes", "pass_mark"
     ) if k in source}, title=(source["title"][:190] + " (copy)"))
@@ -977,10 +977,10 @@ def build_results_workbook(course_name: str, exams: list[dict], names: dict[str,
     wb = Workbook()
     summary = wb.active
     summary.title = "Summary"
-    summary.append([f"{course_name} — exam results"])
+    summary.append([f"{course_name} — assessment results"])
     summary["A1"].font = Font(bold=True, size=14)
     summary.append([])
-    header = ["Exam", "Type", "Out of", "Students", "Mean %", "Median %", "Highest %", "Lowest %",
+    header = ["Assessment", "Type", "Out of", "Students", "Mean %", "Median %", "Highest %", "Lowest %",
               "Pass mark %", "Pass rate %", "Answers awaiting review", "Results released"]
     summary.append(header)
     for cell in summary[3]:
@@ -999,7 +999,7 @@ def build_results_workbook(course_name: str, exams: list[dict], names: dict[str,
         ])
 
         # Sheet names: at most 31 characters, none of []:*?/\ and unique.
-        base = " ".join(_BAD_SHEET_CHARS.sub(" ", paper["title"]).split())[:28] or "Exam"
+        base = " ".join(_BAD_SHEET_CHARS.sub(" ", paper["title"]).split())[:28] or "Assessment"
         title, i = base, 2
         while title in used:
             title, i = f"{base[:26]} {i}", i + 1
@@ -1049,7 +1049,7 @@ def export_results(course_id: str, user=Depends(lecturer_guard)):
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{course_id}-exam-results.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="{course_id}-assessment-results.xlsx"'},
     )
 
 

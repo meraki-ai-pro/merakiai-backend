@@ -239,7 +239,7 @@ _LABELS = {"gs": "Guided scenario", "todo": "Assigned", "done": "Completed",
            "closed": "Not completed before closing", "not published": "Not opened yet",
            "lesson": "Mini-lesson", "paper": "Practice paper", "yes": "Yes", "no": "No",
            "source.drawer_opened": "Source opened", "video.completed": "Video watched through",
-           "assessment.submitted": "Exam submitted", "turn.completed": "Question answered",
+           "assessment.submitted": "Assessment submitted", "turn.completed": "Question answered",
            "session.started": "Session started"}
 _LONG_TEXT = {"student_message", "tutor_answer", "comment", "answer"}
 
