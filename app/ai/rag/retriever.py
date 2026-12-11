@@ -36,19 +36,18 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
 from openai import AsyncOpenAI
-from pinecone import Pinecone
 
 from app.ai.ingestion.namespaces import search_namespaces
 from app.ai.rag import embedding_cache
 from app.ai.rag.visibility import visible_document_ids
 from app.core.events import RETRIEVAL_EMPTY, emit
+from app.core.pinecone import get_index
 from app.db.supabase import get_async_supabase
 
 logger = logging.getLogger(__name__)
 
 # Lazy singletons
 _openai_client: AsyncOpenAI | None = None
-_pinecone_index = None
 
 # How many candidates to pull before fusion and re-ranking. Retrieval quality
 # depends far more on the pool being wide than on the final k being large.
@@ -63,20 +62,6 @@ def _get_openai() -> AsyncOpenAI:
             raise RuntimeError("Missing OPENAI_API_KEY environment variable.")
         _openai_client = AsyncOpenAI(api_key=api_key)
     return _openai_client
-
-
-def _get_pinecone_index():
-    global _pinecone_index
-    if _pinecone_index is None:
-        api_key = os.getenv("PINECONE_API_KEY")
-        index_name = os.getenv("PINECONE_INDEX") or os.getenv("PINECONE_INDEX_NAME")
-        if not api_key or not index_name:
-            raise RuntimeError(
-                "Missing PINECONE_API_KEY or PINECONE_INDEX/PINECONE_INDEX_NAME environment variables."
-            )
-        pc = Pinecone(api_key=api_key)
-        _pinecone_index = pc.Index(index_name)
-    return _pinecone_index
 
 
 # ── Retrieved chunk ──────────────────────────────────────────────────────────
@@ -350,10 +335,9 @@ async def _query_namespace(
     top_k: int,
     document_ids: List[str] | None = None,
 ) -> List[RetrievedChunk]:
-    index = _get_pinecone_index()
     try:
         results = await asyncio.to_thread(
-            index.query,
+            _query_index,
             vector=embedding,
             top_k=top_k,
             include_metadata=True,
@@ -369,6 +353,10 @@ async def _query_namespace(
         for chunk in (_chunk_from_match(m, namespace) for m in results.get("matches", []))
         if chunk.text
     ]
+
+
+def _query_index(**query):
+    return get_index().query(**query)
 
 
 # ── Re-ranking ───────────────────────────────────────────────────────────────

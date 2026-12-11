@@ -1,42 +1,11 @@
 import json
 import logging
-import os
 from typing import Any, Dict, List, Sequence
 
-from pinecone import Pinecone
-
 from app.ai.ingestion.structured_chunker import to_pinecone_metadata
+from app.core.pinecone import get_index as _get_index
 
 logger = logging.getLogger(__name__)
-
-# Lazy singleton. This module used to build the client and call list_indexes()
-# at *import* time — a network round-trip on the import path of every process
-# that touched ingestion, and an unrecoverable crash if Pinecone happened to be
-# unreachable while the app was starting.
-_index = None
-
-
-def _get_index():
-    global _index
-    if _index is not None:
-        return _index
-
-    api_key = os.getenv("PINECONE_API_KEY")
-    index_name = os.getenv("PINECONE_INDEX") or os.getenv("PINECONE_INDEX_NAME")
-    if not api_key:
-        raise RuntimeError("PINECONE_API_KEY is not set")
-    if not index_name:
-        raise RuntimeError("PINECONE_INDEX is not set")
-
-    pc = Pinecone(api_key=api_key)
-    if index_name not in pc.list_indexes().names():
-        raise RuntimeError(
-            f"Pinecone index '{index_name}' not found. "
-            "Create it in Pinecone or update PINECONE_INDEX/PINECONE_INDEX_NAME."
-        )
-    _index = pc.Index(index_name)
-    return _index
-
 
 def _normalize_embedding(embedding):
     if isinstance(embedding, str):
