@@ -121,15 +121,20 @@ def list_students(course_id: str, status: str | None = None, user=Depends(lectur
     assert_course_owner(user, course_id)
     sb = get_supabase()
 
-    query = sb.table("enrolments").select(
-        "id, student_id, status, enrolled_at, completed_at, withdrawn_at"
-    ).eq("course_id", course_id)
-    if status:
-        if status not in ALL_STATUSES:
-            raise HTTPException(status_code=400, detail=f"Unknown status {status!r}")
-        query = query.eq("status", status)
+    if status and status not in ALL_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Unknown status {status!r}")
 
-    enrolments = query.order("enrolled_at", desc=True).execute().data or []
+    def fetch(columns: str) -> list[dict]:
+        query = sb.table("enrolments").select(columns).eq("course_id", course_id)
+        if status:
+            query = query.eq("status", status)
+        return query.order("enrolled_at", desc=True).execute().data or []
+
+    columns = "id, student_id, status, enrolled_at, completed_at, withdrawn_at"
+    try:
+        enrolments = fetch(f"{columns}, last_activity_at")
+    except Exception:  # noqa: BLE001 — sql/028 not applied: the list still works, without "last active"
+        enrolments = fetch(columns)
     if not enrolments:
         return {"students": []}
 

@@ -43,6 +43,9 @@ set is safe.
 | 027 | exam_pass_mark | `assessments.pass_mark` (instructor-set pass mark; NULL = 50%) |
 | 028 | durable_course_engagement | `enrolments.first_started_at`, `last_activity_at`, and a trigger that preserves course-started status after session deletion |
 | 029 | exam_integrity_reviews | Instructor integrity decisions, deductions and release-gated student feedback (required by exam results endpoints) |
+| 030 | close_attempt_read_leak | Drops the policy that let students read their own attempts before release |
+| 031 | staff_withdrawal_blocks_code_reentry | An instructor's withdrawal survives the class invite code |
+| 032 | assessment_extra_time | Extra minutes for a student on one assessment; no row = their usual allowance |
 
 ## Dependencies worth knowing
 

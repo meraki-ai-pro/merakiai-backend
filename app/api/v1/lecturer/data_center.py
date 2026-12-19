@@ -1,4 +1,8 @@
-"""Data Center: every course dataset an instructor may need, as CSV, by date range.
+"""Data Center: every course dataset an instructor may need, as Excel, by date range.
+
+Each workbook is laid out for reading, not only for analysis: a Summary sheet
+(what this is, the period, and a row per student where that makes sense), the
+data itself as a filterable table, and a Column guide in plain words.
 
 One endpoint, one dataset per call. Each dataset filters on the timestamp that
 says when the thing happened (a session's start, an answer's submission, an
@@ -10,9 +14,10 @@ Either may be omitted for an open range.
 
 from __future__ import annotations
 
-import csv
+import base64
 import io
 import re
+from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Literal
 
@@ -25,7 +30,7 @@ router = APIRouter(prefix="/courses/{course_id}/data", tags=["Instructor – Dat
 
 Dataset = Literal["students", "sessions", "conversations", "exam_results", "mastery", "activities", "engagement", "feedback"]
 
-# Hard ceiling per download. A pilot course is far below it; past it the CSV
+# Hard ceiling per download. A pilot course is far below it; past it the file
 # says it was cut rather than silently being incomplete.
 MAX_ROWS = 50_000
 _PAGE = 1000
@@ -233,24 +238,36 @@ _HEADERS = {
     "student_message": "Student message", "tutor_answer": "Tutor answer", "comment": "Comment",
     "mastery_percent": "Mastery (%)", "attempts": "Review answers counted", "correct": "Correct answers",
     "required": "Required before other study", "kind": "Activity type", "activity": "Activity",
+    "session_title": "Session title",
     "nps": "Recommendation score (0 to 10)", "rating": "Rating", "event": "Event",
 }
-_LABELS = {"gs": "Guided scenario", "todo": "Assigned", "done": "Completed",
+_LABELS = {"gs": "Guided scenario", "application": "Review", "practice": "Review", "todo": "Assigned", "done": "Completed",
            "closed": "Not completed before closing", "not published": "Not opened yet",
            "lesson": "Mini-lesson", "paper": "Practice paper", "yes": "Yes", "no": "No",
            "source.drawer_opened": "Source opened", "video.completed": "Video watched through",
            "assessment.submitted": "Assessment submitted", "turn.completed": "Question answered",
-           "session.started": "Session started"}
+           "session.started": "Session started", "citation.clicked": "Citation clicked",
+           "board.narration_played": "Narration played", "board.slide_viewed": "Slide viewed",
+           "video.progress": "Video watched in part", "mastery.updated": "Mastery updated",
+           "misconception.detected": "Misconception detected",
+           "retrieval.empty": "Nothing found in course material",
+           "retrieval.weak": "Weak match in course material",
+           "retrieval.chunks": "Course material searched",
+           "retrieval.rewritten": "Question reworded to search again",
+           "enrolment.created": "Joined the course", "enrolment.changed": "Enrolment status changed"}
+# Needed to match rows across files, but not to read them: kept at the far right.
+_IDS = ("student_id", "session_id", "activity_id")
 _LONG_TEXT = {"student_message", "tutor_answer", "comment", "answer"}
 
 
 def format_dataset(dataset: str, header: list[str], rows: list[list]) -> tuple[list[str], list[list]]:
     """Apply the guide without inventing unavailable measurements or labels."""
-    keys = [k for k in ("student_id", "name", "email") if k in header]
-    keys += [k for k in header if k not in keys and k not in _LONG_TEXT]
+    keys = [k for k in ("name", "email") if k in header]
+    keys += [k for k in header if k not in keys and k not in _LONG_TEXT and k not in _IDS]
     if dataset == "mastery":
         keys.insert(keys.index("mastery_percent") + 1, "level")
     keys += [k for k in header if k in _LONG_TEXT]
+    keys += [k for k in _IDS if k in header]
     formatted = []
     for values in rows:
         record = dict(zip(header, values))
@@ -262,7 +279,9 @@ def format_dataset(dataset: str, header: list[str], rows: list[list]) -> tuple[l
             value = record.get(key)
             if value is not None and (key.endswith("_at") or key == "at"):
                 parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                value = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
+                # A real date, so Excel can sort and filter by it. Excel has no
+                # time zones; every date column says UTC in its heading.
+                value = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
             elif key in {"mode", "format", "status", "required", "archived", "kind", "event", "role", "type"} and isinstance(value, str):
                 value = _LABELS.get(value, value.replace("_", " ").replace(".", " ").capitalize())
             output.append(value)
@@ -291,13 +310,158 @@ def safe_cell(value):
     return value
 
 
-def to_csv(header: list[str], rows: list[list]) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(header)
-    writer.writerows([safe_cell(v) for v in row] for row in rows)
-    if len(rows) >= MAX_ROWS:
-        writer.writerow([f"(cut at {MAX_ROWS} rows — narrow the date range for the rest)"])
+# ── Workbook ────────────────────────────────────────────────────────────────
+
+_TITLES = {
+    "students": ("Students", "Everyone who has joined the course, with their status."),
+    "sessions": ("Study sessions", "One row per study session with the tutor."),
+    "conversations": ("Questions & answers", "One row per question a student asked, with the tutor's answer."),
+    "exam_results": ("Assessment answers", "One row per answer a student gave."),
+    "mastery": ("Topic mastery", "How well each student is doing on each topic."),
+    "activities": ("Assigned activities", "Lessons and practice you assigned, and whether they were done."),
+    "engagement": ("Activity log", "One row per action recorded on the course."),
+    "feedback": ("Feedback", "Ratings and comments left about the course."),
+}
+
+# Only where the heading does not already say it.
+_GUIDE = {
+    "Status": "Active: studying now. Completed: finished, still has access. Withdrawn: no longer has access.",
+    "Extra time (minutes)": "The student's usual extra minutes on timed assessments.",
+    "Mode": "Learn: the tutor teaches. Review: the tutor asks questions. Guided scenarios count as Review.",
+    "Format": "Whether the tutor answered in text or by video.",
+    "Archived": "Yes when the student has filed the session away.",
+    "Questions asked": "Messages the student sent in the session.",
+    "Time on task (minutes)": "Time between one question and the next. A pause longer than 15 minutes counts as 15. Blank when only one question was asked.",
+    "Sources cited": "Course files the answer drew on.",
+    "Mastery (%)": "Recent answers count more than old ones, so this is not the share of answers that were correct.",
+    "Level": "Secure: 70% and above. Developing: 40% to 69%. Struggling: below 40%.",
+    "Review answers counted": "Graded answers behind the mastery figure. Fewer than five is a weak signal.",
+    "Required before other study": "Yes when the student had to finish it before studying anything else.",
+    "Recommendation score (0 to 10)": "How likely the student is to recommend Meraki. 10 is most likely.",
+    "Student ID": "Meraki's internal reference. Use it to match a student across files.",
+    "Session ID": "Meraki's internal reference. Use it to match a session across files.",
+    "Activity ID": "Meraki's internal reference for the activity.",
+}
+
+_FILLS = {"Secure": "D1FAE5", "Completed": "D1FAE5", "Developing": "FEF3C7", "Struggling": "FEE2E2",
+          "Not completed before closing": "FEE2E2"}
+_LONG_LABELS = {_HEADERS.get(k, k.capitalize()) for k in _LONG_TEXT}
+
+
+def student_summary(dataset: str, header: list[str], rows: list[list]) -> tuple[list[str], list[list]] | None:
+    """One row per student from formatted rows, or None where that says nothing new."""
+    if dataset not in ("sessions", "mastery", "engagement", "activities"):
+        return None
+    col = {label: i for i, label in enumerate(header)}
+    by_student: dict[str, list[list]] = {}
+    for row in rows:
+        # By id: two students may share a name.
+        by_student.setdefault(row[col["Student ID"]], []).append(row)
+    groups = sorted(by_student.values(), key=lambda g: str(g[0][col["Student name"]] or g[0][col["Email"]] or "").lower())
+    who = lambda g: [g[0][col["Student name"]], g[0][col["Email"]]]  # noqa: E731
+
+    if dataset == "sessions":
+        asked, minutes, last = col["Questions asked"], col["Time on task (minutes)"], col["Last activity (UTC)"]
+        return (["Student name", "Email", "Sessions", "Questions asked", "Time on task (minutes)", "Last activity (UTC)"],
+                [[*who(g), len(g), sum(r[asked] or 0 for r in g), round(sum(r[minutes] or 0 for r in g), 1),
+                  max((r[last] for r in g if r[last]), default=None)] for g in groups])
+    if dataset == "mastery":
+        topics = sorted({r[col["Topic"]] for r in rows if r[col["Topic"]]}, key=str.lower)
+        return (["Student name", "Email", *(f"{t} (%)" for t in topics)],
+                [[*who(g), *({r[col["Topic"]]: r[col["Mastery (%)"]] for r in g}.get(t) for t in topics)] for g in groups])
+    column = col["Event" if dataset == "engagement" else "Status"]
+    kinds = sorted({r[column] for r in rows if r[column]})
+    return (["Student name", "Email", *kinds],
+            [[*who(g), *(Counter(r[column] for r in g)[k] for k in kinds)] for g in groups])
+
+
+def build_workbook(dataset: str, course_name: str, period: str, header: list[str], rows: list[list]) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.properties import PageSetupProperties
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    from app.core.mastery import band
+
+    title, about = _TITLES[dataset]
+    wrap, top = Alignment(wrap_text=True, vertical="top"), Alignment(vertical="top")
+    head_font, head_fill = Font(name="Calibri", bold=True, color="FFFFFF"), PatternFill("solid", start_color="1D4ED8")
+    wb = Workbook()
+
+    def put(ws, row: int, column: int, value):
+        cell = ws.cell(row=row, column=column)
+        if isinstance(value, str):
+            cell.value = ILLEGAL_CHARACTERS_RE.sub("", value)
+            # Never a formula: student text starting with "=" must show as
+            # typed, not run. No stray apostrophe needed, unlike in a CSV.
+            cell.data_type = "s"
+        else:
+            cell.value = value
+        if isinstance(value, datetime):
+            cell.number_format = "d mmm yyyy, hh:mm"
+        return cell
+
+    def table(ws, name: str, at: int, head: list[str], body: list[list]):
+        """A banded, filterable Excel table starting on row ``at``."""
+        for c, label in enumerate(head, 1):
+            # Styled directly as well as by the table: Google Sheets and
+            # LibreOffice drop Excel's table styles.
+            cell = put(ws, at, c, label)
+            cell.alignment, cell.font, cell.fill = wrap, head_font, head_fill
+            letter = get_column_letter(c)
+            ws.column_dimensions[letter].width = (
+                60 if label in _LONG_LABELS else 26 if label in ("Student name", "Email", "Session title", "Topic", "Activity")
+                else 38 if label.endswith(" ID") else 18)
+        for r, row in enumerate(body, at + 1):
+            for c, value in enumerate(row, 1):
+                cell = put(ws, r, c, value)
+                cell.alignment = wrap if head[c - 1] in _LONG_LABELS else top
+                if isinstance(value, str) and value in _FILLS:
+                    cell.fill = PatternFill("solid", start_color=_FILLS[value])
+        if body:
+            tab = Table(displayName=name, ref=f"A{at}:{get_column_letter(len(head))}{at + len(body)}")
+            tab.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+            ws.add_table(tab)
+        # Prints sideways, all columns on the page, headings repeated.
+        ws.page_setup.orientation, ws.page_setup.fitToHeight = "landscape", 0
+        ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+        ws.print_title_rows = f"{at}:{at}"
+        ws.freeze_panes = ws.cell(row=at + 1, column=2 if head[0] == "Student name" else 1)
+
+    summary = wb.active
+    summary.title = "Summary"
+    put(summary, 1, 1, f"{course_name} — {title}").font = Font(name="Calibri", bold=True, size=14)
+    put(summary, 2, 1, about)
+    put(summary, 3, 1, f"Period: {period}")
+    put(summary, 4, 1, f"Rows: {len(rows):,}" + (
+        f" (cut at {MAX_ROWS:,} rows; narrow the date range for the rest)" if len(rows) >= MAX_ROWS else ""))
+    per_student = student_summary(dataset, header, rows) if rows else None
+    if per_student:
+        put(summary, 6, 1, "By student").font = Font(name="Calibri", bold=True, size=12)
+        table(summary, "ByStudent", 7, *per_student)
+        if dataset == "mastery":
+            for row in summary.iter_rows(min_row=8, min_col=3):
+                for cell in row:
+                    if cell.value is not None:
+                        cell.fill = PatternFill("solid", start_color=_FILLS[band(cell.value / 100).capitalize()])
+    else:
+        summary.column_dimensions["A"].width = 60
+
+    data = wb.create_sheet(title)
+    table(data, "CourseData", 1, header, rows)
+    if not rows:
+        put(data, 2, 1, "Nothing in this period.")
+
+    guide = wb.create_sheet("Column guide")
+    table(guide, "ColumnGuide", 1, ["Column", "What it means"],
+          [[h, _GUIDE[h]] for h in header if h in _GUIDE]
+          + [["Dates and times", "All in UTC, which is the same as the time in Ghana."]])
+    guide.column_dimensions["A"].width, guide.column_dimensions["B"].width = 32, 100
+
+    buf = io.BytesIO()
+    wb.save(buf)
     return buf.getvalue()
 
 
@@ -306,14 +470,21 @@ def download(
     course_id: str, dataset: Dataset, start: date | None = None, end: date | None = None,
     user=Depends(lecturer_guard),
 ):
-    """One dataset as CSV text: ``{filename, rows, csv}``."""
+    """One dataset as an Excel workbook: ``{filename, rows, xlsx}``, xlsx in base64."""
     assert_course_owner(user, course_id)
     lo, hi = day_bounds(start, end)
     sb = get_supabase()
+    course = (sb.table("courses").select("name, owner_id").eq("id", course_id).execute().data or [{}])[0]
     header, rows = DATASETS[dataset](sb, course_id, lo, hi)
+    if dataset != "feedback":  # feedback names the writer's role, so theirs is not mistaken for a student's
+        who = header.index("student_id")
+        rows = [r for r in rows if not r[who] or r[who] != course.get("owner_id")]
     header, rows = format_dataset(dataset, header, rows)
     span = f"_{start or 'start'}_to_{end or 'now'}" if (start or end) else ""
-    course = sb.table("courses").select("name").eq("id", course_id).execute().data or []
-    slug = re.sub(r"[^a-z0-9]+", "-", (course[0].get("name") or course_id).lower()).strip("-") if course else course_id
+    name = course.get("name") or course_id
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     label = "activity-log" if dataset == "engagement" else dataset.replace("_", "-")
-    return {"filename": f"{slug}_{label}{span}.csv", "rows": len(rows), "csv": to_csv(header, rows)}
+    day = lambda d: f"{d.day} {d:%b %Y}"  # noqa: E731
+    period = f"{day(start) if start else 'the beginning'} to {day(end) if end else 'today'}" if (start or end) else "All time"
+    return {"filename": f"{slug}_{label}{span}.xlsx", "rows": len(rows),
+            "xlsx": base64.b64encode(build_workbook(dataset, name, period, header, rows)).decode()}

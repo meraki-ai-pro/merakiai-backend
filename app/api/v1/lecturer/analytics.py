@@ -59,14 +59,18 @@ def course_analytics(course_id: str, user=Depends(lecturer_guard)):
 
     enrolments = _safe(lambda: _course_enrolments(sb, course_id), [])
     status_counts = Counter(e["status"] for e in enrolments)
-    student_ids = [e["student_id"] for e in enrolments]
+    enrolled_ids = {e["student_id"] for e in enrolments}
 
     sessions = _safe(
         lambda: sb.table("sessions").select("id, user_id, current_mode, started_at, ended_at")
         .eq("course_id", course_id).limit(10000).execute().data or [],
         [],
     )
-    mode_counts = Counter((s.get("current_mode") or "learn") for s in sessions)
+    # Students' sessions only, like every other figure here: not the
+    # instructor trying the course out.
+    mode_counts = Counter(
+        (s.get("current_mode") or "learn") for s in sessions if s["user_id"] in enrolled_ids
+    )
 
     documents = _safe(
         lambda: sb.table("documents").select("id, is_published, status, target_modes, deleted_at")
@@ -89,7 +93,6 @@ def course_analytics(course_id: str, user=Depends(lecturer_guard)):
     # author includes admins and lecturers testing the course, which produced
     # "7 of 5 students have started" on a real dashboard and, worse, drove
     # enrolled_but_never_started to zero through the max() below.
-    enrolled_ids = set(student_ids)
     durable_started_ids = {
         e["student_id"] for e in enrolments if e.get("first_started_at")
     }
@@ -100,6 +103,15 @@ def course_analytics(course_id: str, user=Depends(lecturer_guard)):
         durable_started_ids | {s["user_id"] for s in sessions}
     ) & enrolled_ids
     active_students = len(started_ids)
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    seen = (
+        [(e["student_id"], e.get("last_activity_at")) for e in enrolments]
+        + [(s["user_id"], s.get("started_at")) for s in sessions]
+    )
+    studied_this_week = {
+        student for student, at in seen
+        if student in enrolled_ids and (ts := _parse_ts(at)) and ts >= week_ago
+    }
     staff_sessions = len({s["user_id"] for s in sessions} - enrolled_ids)
 
     return {
@@ -110,6 +122,7 @@ def course_analytics(course_id: str, user=Depends(lecturer_guard)):
             "completed": status_counts.get("completed", 0),
             "withdrawn": status_counts.get("withdrawn", 0),
             "ever_opened_a_session": active_students,
+            "studied_last_7_days": len(studied_this_week),
             "enrolled_but_never_started": len(enrolled_ids) - active_students,
             # Named, so the instructor can follow up with each one.
             "never_started": sorted(
@@ -150,8 +163,8 @@ def course_analytics(course_id: str, user=Depends(lecturer_guard)):
             "approved": sum(1 for v in videos if v.get("approved_at")),
             "failed": sum(1 for v in videos if v.get("status") == "failed"),
         },
-        "mastery": _mastery_summary(sb, course_id),
-        "engagement": _engagement_summary(sb, course_id),
+        "mastery": _mastery_summary(sb, course_id, enrolled_ids),
+        "engagement": _engagement_summary(sb, course_id, enrolled_ids),
         # Enrolled students only: a lecturer testing their own course is not study time.
         "time_on_task": _safe(
             lambda: _time_on_task(_session_turns(
@@ -294,7 +307,13 @@ def _daily_activity(sessions: list[dict], enrolled_ids: set[str], today=None) ->
     ]
 
 
-def _mastery_summary(sb, course_id: str) -> dict:
+def _of_students(rows: list[dict], student_ids: set[str]) -> list[dict]:
+    """Only rows of people enrolled on the course: an instructor trying out
+    Review questions earns mastery rows too, and is not a student."""
+    return [r for r in rows if r["student_id"] in student_ids]
+
+
+def _mastery_summary(sb, course_id: str, enrolled_ids: set[str]) -> dict:
     """Cohort mastery, bucketed. Reported as counts, not a cohort mean —
     an average over topics with wildly different attempt counts is not a
     number anyone should act on."""
@@ -303,6 +322,7 @@ def _mastery_summary(sb, course_id: str) -> dict:
         .eq("course_id", course_id).limit(20000).execute().data or [],
         [],
     )
+    rows = _of_students(rows, enrolled_ids)
     if not rows:
         return {"measured": False, "reason": "No graded attempts yet."}
 
@@ -344,13 +364,14 @@ def _mastery_summary(sb, course_id: str) -> dict:
     }
 
 
-def _engagement_summary(sb, course_id: str) -> dict:
-    """Counts straight off the events stream."""
+def _engagement_summary(sb, course_id: str, enrolled_ids: set[str]) -> dict:
+    """Counts straight off the events stream, students only."""
     rows = _safe(
         lambda: sb.table("events").select("event_type, user_id")
         .eq("course_id", course_id).limit(50000).execute().data or [],
         [],
     )
+    rows = [r for r in rows if r.get("user_id") in enrolled_ids]
     if not rows:
         return {"measured": False, "reason": "No events recorded yet."}
 
@@ -386,6 +407,8 @@ def mastery_breakdown(course_id: str, user=Depends(lecturer_guard)):
         .eq("course_id", course_id).limit(20000).execute().data or [],
         [],
     )
+    enrolled = _safe(lambda: _course_enrolments(sb, course_id), [])
+    rows = _of_students(rows, {e["student_id"] for e in enrolled})
     if not rows:
         return {"measured": False, "reason": "No graded attempts yet.", "topics": [], "students": []}
 
