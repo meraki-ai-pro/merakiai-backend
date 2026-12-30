@@ -120,6 +120,11 @@ class TestGenerating:
         assert refused(generate, 502) == "No usable questions came back. Try again."
         assert store.tables["self_test_questions"] == []
 
+    def test_the_log_never_holds_the_answers(self, use, caplog):
+        use(reply='{"questions": [{"correct_answer": "SECRET"')
+        refused(generate, 502)
+        assert "generation failed" in caplog.text and "SECRET" not in caplog.text
+
     def test_opened_while_writing_nothing_is_added(self, use, monkeypatch):
         store = use(bank(basic=1), reply=[raw()])
 

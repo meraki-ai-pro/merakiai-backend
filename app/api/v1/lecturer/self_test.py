@@ -112,7 +112,8 @@ async def generate(course_id: str, module_id: str, request: Request, user=Depend
         questions = await core.write_questions(
             module, level, count, core.passage_window(passages, len(prompts)), prompts)
     except Exception as exc:  # noqa: BLE001 — the model or its reply; the instructor retries either way
-        logger.warning("Self-Test generation failed for module=%s: %s", module_id, exc)
+        # The type only: a parse error quotes the reply, answers included.
+        logger.warning("Self-Test generation failed for module=%s: %s", module_id, type(exc).__name__)
         questions = []
     if not questions:
         raise HTTPException(status_code=502, detail="No usable questions came back. Try again.")
