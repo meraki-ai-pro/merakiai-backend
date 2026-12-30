@@ -28,6 +28,7 @@ from app.api.v1.narration import router as narration_router
 from app.api.v1.enrolments import router as enrolments_router
 from app.api.v1.events import router as events_router
 from app.api.v1.assessments import router as assessments_router
+from app.api.v1.self_test import router as self_test_router
 from app.api.v1.feedback_suite import router as feedback_suite_router
 from app.api.v1.lifecycle import router as lifecycle_router
 from app.api.v1.render import router as render_router
@@ -153,6 +154,7 @@ app.include_router(narration_router)
 app.include_router(enrolments_router)
 app.include_router(events_router)
 app.include_router(assessments_router)
+app.include_router(self_test_router)
 app.include_router(feedback_suite_router)
 app.include_router(lifecycle_router)
 app.include_router(render_router)

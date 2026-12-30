@@ -3,17 +3,24 @@
 import itertools
 
 
+UNIQUE = {"self_test_attempts": ("module_id", "student_id"), "self_test_sets": ("attempt_id", "set_no")}
+
+
 class Store:
+    """``before[(table, operation)]`` runs once, just before that call lands: it
+    plays the part of another request arriving at the same moment."""
+
     def __init__(self, **tables):
+        self.before = {}
         self.tables, self._ids = tables, itertools.count(1)
 
     def table(self, name):
-        return _Query(self, self.tables.setdefault(name, []))
+        return _Query(self, name, self.tables.setdefault(name, []))
 
 
 class _Query:
-    def __init__(self, store, rows):
-        self.store, self.rows = store, rows
+    def __init__(self, store, name, rows):
+        self.store, self.name, self.rows = store, name, rows
         self.wheres, self.op, self.values, self.sorts, self.top = [], "select", None, [], None
 
     def select(self, *_a, **_k): return self
@@ -27,8 +34,15 @@ class _Query:
     def is_(self, column, _null): self.wheres.append(lambda r: r.get(column) is None); return self
 
     def execute(self):
+        interrupt = self.store.before.pop((self.name, self.op), None)
+        if interrupt:
+            interrupt()
         if self.op == "insert":
             new = self.values if isinstance(self.values, list) else [self.values]
+            key = UNIQUE.get(self.name, ())
+            taken = {tuple(r[k] for k in key) for r in self.rows} if key else set()
+            if any(tuple(row[k] for k in key) in taken for row in new):
+                raise RuntimeError("duplicate key value violates unique constraint")
             found = [{"id": f"id{next(self.store._ids)}", **row} for row in new]
             self.rows.extend(found)
         else:

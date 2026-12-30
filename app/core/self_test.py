@@ -80,6 +80,36 @@ def next_gap(counts: dict[str, int]) -> tuple[str, int] | None:
     return None
 
 
+def next_level(level: str, correct: int) -> str:
+    """4-5 right goes up a level, 3 stays, 0-2 goes down."""
+    step = 1 if correct >= 4 else 0 if correct == 3 else -1
+    return LEVELS[min(max(LEVELS.index(level) + step, 0), len(LEVELS) - 1)]
+
+
+def pick_set(bank: list[dict], level: str, used: set[str]) -> list[dict]:
+    """The next five at this level, in bank order, so that everyone on the same
+    path through the levels answers the same questions."""
+    unused = [q for q in bank if q["difficulty"] == level and q["id"] not in used]
+    return sorted(unused, key=lambda q: q["position"])[:SET_SIZE]
+
+
+def mark(questions: list[dict], answers: list[dict]) -> tuple[int, list[dict]]:
+    """Score and per-question record. ValueError unless every question has
+    exactly one answer, chosen from its own options."""
+    by_id = {q["id"]: q for q in questions}
+    if sorted(a["question_id"] for a in answers) != sorted(by_id):
+        raise ValueError("one answer per question")
+    if any(a["choice"] not in by_id[a["question_id"]]["options"] for a in answers):
+        raise ValueError("not one of the options")
+    marked = [{
+        "question_id": a["question_id"], "choice": a["choice"],
+        "correct": a["choice"] == by_id[a["question_id"]]["correct_answer"],
+        # Reported by the browser: kept for analysis, never trusted for marking.
+        "seconds": min(max(round(a["seconds"] or 0), 0), 86400),
+    } for a in answers]
+    return sum(a["correct"] for a in marked), marked
+
+
 def answerable(options: list[str], correct_answer: str) -> bool:
     """Four different options, one of them the answer."""
     return len(options) == 4 and all(options) and len(set(options)) == 4 and correct_answer in options
