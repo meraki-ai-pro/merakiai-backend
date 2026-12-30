@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.core import assignments, events
+from app.core import assignments, course_modules, events
 from app.core.rate_limit import rate_limit
 from app.core.auth import auth_guard
 from app.core.enrolment import (
@@ -136,7 +136,10 @@ def list_sessions(
 
     base_columns = "id, current_mode, prefers_video, started_at, ended_at, course_id"
     try:
-        rows = _rows(base_columns + ", title, pinned_at, archived_at", filter_archived=True)
+        try:
+            rows = _rows(base_columns + ", title, pinned_at, archived_at, module_id", filter_archived=True)
+        except Exception:  # sql/033 not applied: no modules
+            rows = _rows(base_columns + ", title, pinned_at, archived_at", filter_archived=True)
     except Exception:
         # sql/018 not applied: nothing can be archived yet, so the archive is
         # empty and the main list is every session, as before.
@@ -187,6 +190,7 @@ def list_sessions(
             "current_mode": row.get("current_mode", "learn"),
             "prefers_video": row.get("prefers_video", False),
             "course_id": row.get("course_id"),
+            "module_id": row.get("module_id"),
             "message_count": message_counts.get(sid, 0),
             "started_at": row.get("started_at"),
             "ended_at": row.get("ended_at"),
@@ -244,12 +248,17 @@ def create_session(
     require_mode_enabled(payload.course_id, mode)
     assignments.require_unlocked(user["id"], payload.course_id)
 
+    module_id = str(payload.module_id) if payload.module_id else None
+    if module_id and module_id not in {m["id"] for m in course_modules.modules_for_student(payload.course_id)}:
+        raise HTTPException(status_code=400, detail="That module is no longer on this course. Choose another one.")
+
     ins = supabase.table("sessions").insert({
         "user_id": user["id"],
         "course_id": payload.course_id,
         "current_mode": mode,
         "prefers_video": payload.prefers_video,
         "started_at": _now_iso(),
+        **({"module_id": module_id} if module_id else {}),
     }).execute()
 
     if not ins.data:
@@ -269,10 +278,18 @@ def create_session(
     return {
         "session_id": row["id"],
         "course_id": row["course_id"],
+        "module_id": module_id,
         "current_mode": row["current_mode"],
         "prefers_video": row["prefers_video"],
         "started_at": row.get("started_at"),
     }
+
+
+@router.get("/modules/{course_id}")
+def list_course_modules(course_id: str, user=Depends(auth_guard)):
+    """The modules a student may study, all open. Empty on a free-flowing course."""
+    require_enrolment(user, course_id)
+    return {"modules": course_modules.modules_for_student(course_id)}
 
 
 @router.get("/activities/{course_id}")

@@ -382,6 +382,7 @@ def build_system_and_user(
     academic_level: str | None = None,
     insufficient_context: bool = False,
     previous_help: int | None = None,
+    module_title: str | None = None,
 ) -> tuple[str, str]:
     """Return ``(system_text, user_text)`` for a RAG turn.
 
@@ -437,8 +438,15 @@ def build_system_and_user(
     # Where the help ladder stands. Per turn, so it rides the user text.
     ladder_block = help_ladder.previous_state_note(previous_help) if mode == "learn" else ""
 
+    module_block = (
+        f"\nCURRENT MODULE: {module_title}\nThe student chose to study this module. Take \"this module\" or "
+        "\"this topic\" to mean it, and keep examples within it. If they ask about another part of "
+        "the course, answer that too.\n"
+        if module_title else ""
+    )
+
     user_text = (
-        f"{memory_block}{ladder_block}\n{reference_block}\n{format_block}\n"
+        f"{module_block}{memory_block}{ladder_block}\n{reference_block}\n{format_block}\n"
         f"STUDENT QUESTION:\n{fence(user_message)}"
     ).strip()
 

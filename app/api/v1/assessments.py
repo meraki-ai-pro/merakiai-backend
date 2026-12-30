@@ -31,12 +31,14 @@ import random
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from app.core import audit, events, mastery, math_answers
 from app.ai.rag.untrusted import UNTRUSTED_RULE, fence, looks_like_injection
+from app.core.course_modules import require_module
 from app.core.rate_limit import rate_limit
 from app.core.auth import assert_course_owner, auth_guard, lecturer_guard
 from app.core.enrolment import require_enrolment
@@ -60,7 +62,6 @@ _IMPORT_EXTENSIONS = frozenset({"pdf", "docx"})
 # response long enough to be cut off mid-array.
 _IMPORT_SLICE_CHARS = 18_000
 
-_EXTRA_TIME_HINT = "Extra time per assessment needs database migration 032 (sql/032_assessment_extra_time.sql)."
 _MIGRATION_HINT = "Assessments need database migration 016 (sql/016_udl_round_exams_soft_delete_titles.sql)."
 
 
@@ -79,6 +80,8 @@ class AssessmentCreate(BaseModel):
     closes_at: datetime | None = None
     # Only these students see the paper. Empty / omitted = the whole course.
     target_student_ids: list[str] | None = Field(None, max_length=1000)
+    # The module it belongs to on a structured course (sql/033).
+    module_id: UUID | None = None
 
     @model_validator(mode="after")
     def _window_is_ordered(self):
@@ -97,7 +100,9 @@ class AssessmentUpdate(BaseModel):
     # [] sends the paper back to the whole course; None leaves it alone.
     target_student_ids: list[str] | None = Field(None, max_length=1000)
     # Explicit clears, because None already means "leave it alone".
+    module_id: UUID | None = None
     untimed: bool = False
+    clear_module: bool = False
     clear_window: bool = False
 
 
@@ -341,24 +346,6 @@ def _extra_time(course_id: str, student_id: str) -> int:
     return int((rows[0].get("extra_time_minutes") if rows else 0) or 0)
 
 
-def _extra_time_for(assessment: dict, student_id: str, usual: int | None = None) -> int:
-    """This student's extra minutes on this assessment: the figure set on the
-    assessment itself (sql/032), otherwise their usual allowance on the course."""
-    try:
-        rows = (
-            get_supabase().table("assessment_extra_time").select("extra_time_minutes")
-            .eq("assessment_id", assessment["id"]).eq("student_id", student_id).limit(1).execute().data
-        )
-    except Exception as exc:  # noqa: BLE001
-        # Falls back to the usual allowance, the rule before sql/032. Logged
-        # because a student's accommodation must never change silently.
-        logger.warning("Per-assessment extra time unavailable for %s: %s", assessment["id"], exc)
-        rows = []
-    if rows:
-        return int(rows[0]["extra_time_minutes"])
-    return _extra_time(assessment["course_id"], student_id) if usual is None else usual
-
-
 def _load(assessment_id: str) -> dict:
     rows = get_supabase().table("assessments").select("*").eq("id", assessment_id).execute().data
     if not rows:
@@ -543,6 +530,8 @@ async def suggest_mark(question: dict, answer: str) -> tuple[float, str, bool]:
 @router.post("")
 def create_assessment(payload: AssessmentCreate, request: Request, user=Depends(lecturer_guard)):
     assert_course_owner(user, payload.course_id)
+    if payload.module_id:
+        require_module(payload.course_id, str(payload.module_id))
     row = payload.model_dump(mode="json", exclude_none=True)
     if not row.get("target_student_ids"):
         row.pop("target_student_ids", None)
@@ -584,8 +573,12 @@ def update_assessment(
     lecturer extending a deadline mid-exam is the common case."""
     assessment = _load_owned(assessment_id, user)
     update = payload.model_dump(
-        mode="json", exclude_none=True, exclude={"untimed", "clear_window"}
+        mode="json", exclude_none=True, exclude={"untimed", "clear_window", "clear_module"}
     )
+    if payload.module_id:
+        require_module(assessment["course_id"], str(payload.module_id))
+    if payload.clear_module:
+        update["module_id"] = None
     if payload.untimed:
         update["time_limit_minutes"] = None
     if payload.clear_window:
@@ -824,13 +817,13 @@ def reuse_assessment(
     assessment_id: str, request: Request, user=Depends(lecturer_guard), body: ReuseRequest | None = None
 ):
     """Copy the paper into a new draft under a title the instructor chooses;
-    never copy sittings, audiences, extra time or results."""
+    never copy sittings, audiences or results."""
     source = _load_owned(assessment_id, user)
     if source["kind"] not in EXAM_KINDS:
         raise HTTPException(status_code=400, detail="Only quizzes, tests and other course assessments can be reused.")
     title = (body.title or "").strip() if body else ""
     payload = AssessmentCreate(**{k: source[k] for k in (
-        "course_id", "kind", "instructions", "time_limit_minutes", "pass_mark"
+        "course_id", "kind", "instructions", "time_limit_minutes", "pass_mark", "module_id"
     ) if k in source}, title=title or source["title"][:190] + " (copy)")
     created = create_assessment(payload, request, user)["assessment"]
     sb = get_supabase()
@@ -1333,48 +1326,6 @@ def set_extra_time(
     return {"status": "ok", "student_id": student_id, "extra_time_minutes": payload.extra_time_minutes}
 
 
-@router.get("/{assessment_id}/extra-time")
-def list_assessment_extra_time(assessment_id: str, user=Depends(lecturer_guard)):
-    """Everyone on the course with their extra minutes on THIS assessment."""
-    assessment = _load_owned(assessment_id, user)
-    students = list_accommodations(assessment["course_id"], user)["students"]
-    try:
-        rows = get_supabase().table("assessment_extra_time").select(
-            "student_id, extra_time_minutes"
-        ).eq("assessment_id", assessment_id).execute().data or []
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=_EXTRA_TIME_HINT) from exc
-    here = {r["student_id"]: r["extra_time_minutes"] for r in rows}
-    return {"students": [
-        {**s, "extra_time_minutes": here.get(s["student_id"], s["extra_time_minutes"])}
-        for s in students
-    ]}
-
-
-@router.put("/{assessment_id}/extra-time/{student_id}")
-def set_assessment_extra_time(
-    assessment_id: str, student_id: str, payload: ExtraTimeUpdate, request: Request,
-    user=Depends(lecturer_guard),
-):
-    """Extra minutes for one student on one assessment. Their usual allowance is untouched."""
-    assessment = _load_owned(assessment_id, user)
-    _enrolled_targets(assessment["course_id"], [student_id])
-    try:
-        get_supabase().table("assessment_extra_time").upsert({
-            "assessment_id": assessment_id, "student_id": student_id,
-            "extra_time_minutes": payload.extra_time_minutes,
-        }, on_conflict="assessment_id,student_id").execute()
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=_EXTRA_TIME_HINT) from exc
-    audit.record(
-        actor=user, action="assessment.extra_time", resource_type="assessment",
-        resource_id=assessment_id, course_id=assessment["course_id"],
-        new_values={"student_id": student_id, "extra_time_minutes": payload.extra_time_minutes},
-        request=request,
-    )
-    return {"status": "ok", "student_id": student_id, "extra_time_minutes": payload.extra_time_minutes}
-
-
 # ── Student ─────────────────────────────────────────────────────────────────
 
 @router.get("/available/{course_id}")
@@ -1404,22 +1355,22 @@ def available(course_id: str, user=Depends(auth_guard)):
     counts: dict[str, int] = {}
     for q in sb.table("assessment_questions").select("assessment_id").in_("assessment_id", ids).execute().data or []:
         counts[q["assessment_id"]] = counts.get(q["assessment_id"], 0) + 1
-    usual = _extra_time(course_id, user["id"])
-    extras = {r["id"]: _extra_time_for(r, user["id"], usual) for r in rows if r.get("time_limit_minutes")}
+    extra = _extra_time(course_id, user["id"])
     starts = {r["assessment_id"]: r["started_at"] for r in
               sb.table("assessment_starts").select("assessment_id, started_at")
               .eq("student_id", user["id"]).in_("assessment_id", ids).execute().data or []}
 
     return {
-        "extra_time_minutes": usual,
+        "extra_time_minutes": extra,
         "assessments": [
             {
                 "id": r["id"], "kind": r["kind"], "title": r["title"],
+                "module_id": r.get("module_id"),
                 "instructions": r.get("instructions"),
                 "question_count": counts.get(r["id"], 0),
                 "time_limit_minutes": r.get("time_limit_minutes"),
-                "your_time_minutes": effective_minutes(r.get("time_limit_minutes"), extras.get(r["id"], 0)),
-                "latest_start_at": latest.isoformat() if (latest := latest_start_for(r, extras.get(r["id"], 0))) else None,
+                "your_time_minutes": effective_minutes(r.get("time_limit_minutes"), extra),
+                "latest_start_at": latest.isoformat() if (latest := latest_start_for(r, extra)) else None,
                 "started_at": starts.get(r["id"]),
                 "opens_at": r.get("opens_at"),
                 "closes_at": r.get("closes_at"),
@@ -1452,7 +1403,7 @@ def take(assessment_id: str, user=Depends(auth_guard)):
         "assessment_id", assessment_id
     ).eq("student_id", user["id"]).execute().data or []
     admitted_at = _now()
-    extra = _extra_time_for(assessment, user["id"])
+    extra = _extra_time(assessment["course_id"], user["id"])
     check_start_allowed(assessment, admitted_at, extra,
                         _ts(existing[0]["started_at"]) if existing else None)
 
@@ -1522,7 +1473,7 @@ def _prepare_submission(assessment_id: str, user: dict) -> tuple[dict, list[dict
             raise HTTPException(status_code=400, detail="Open the paper before submitting it.")
         deadline = deadline_for(
             _ts(start[0]["started_at"]), assessment["time_limit_minutes"],
-            _extra_time_for(assessment, user["id"]),
+            _extra_time(assessment["course_id"], user["id"]),
         )
         if deadline and _now() > deadline + SUBMIT_GRACE:
             raise HTTPException(status_code=403, detail="The time for this paper has ended.")

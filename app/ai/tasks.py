@@ -15,6 +15,7 @@ from app.core.chat_repo import (
     response_format_for_mode,
     log_conversation,
     get_session_course_id,
+    get_session_module,
     get_course_info,
 )
 from app.ai.rag.service import query_rag
@@ -117,8 +118,8 @@ _COURSE_CACHE_TTL = 3600  # seconds
 async def _load_course(session_id: str) -> dict:
     """Fetch course metadata for a session, using Redis to avoid repeated DB calls.
 
-    The session_id → course_id mapping never changes after session creation,
-    so a 1-hour TTL is safe.
+    The session's course and module never change after it is created, so a
+    1-hour TTL is safe. ``module`` is ``{"id", "title"}`` or None.
     """
     cache_key = f"course:session:{session_id}"
     try:
@@ -129,7 +130,8 @@ async def _load_course(session_id: str) -> dict:
         pass  # Redis miss — fall through to DB
 
     course_id = await get_session_course_id(session_id)
-    course = await get_course_info(course_id)
+    course, module = await asyncio.gather(get_course_info(course_id), get_session_module(session_id))
+    course["module"] = module
 
     try:
         _get_redis().setex(cache_key, _COURSE_CACHE_TTL, json.dumps(course, default=str))
@@ -297,6 +299,7 @@ async def _do_rag_turn(
             # taught like a first-year one (Proposal §2.2).
             academic_level=course.get("academic_level"),
             previous_help=previous_help,
+            module=course.get("module"),
         )
     except Exception as e:
         error_result = {"error": str(e), "status": "failed"}
@@ -439,7 +442,9 @@ async def _do_mode_session_start(
     course = await _load_course(session_id)
 
     course_id = course["id"]
-    course_name = course["name"]
+    module = course.get("module") or {}
+    # Named in every Review prompt, so questions are set on the module.
+    course_name = f"{course['name']}, {module['title']}" if module else course["name"]
     difficulty_descriptors = course.get("difficulty_descriptors") or {}
 
     ai_start = time.monotonic()
@@ -456,6 +461,7 @@ async def _do_mode_session_start(
                 course_id=course_id,
                 course_name=course_name,
                 difficulty_descriptors=difficulty_descriptors,
+                module_id=module.get("id"),
             ),
             timeout=float(os.getenv("REVIEW_QUESTION_TIMEOUT_SECONDS", "55")),
         )
@@ -529,6 +535,7 @@ async def _do_mode_session_start(
         course_id=course_id,
         course_name=course_name,
         difficulty_descriptors=difficulty_descriptors,
+        module_id=module.get("id"),
     )
     prompt_text = format_application_prompt(scenario, step=1)
     await asyncio.gather(
@@ -753,7 +760,9 @@ async def _do_mode_session_turn(
     course = await _load_course(session_id)
 
     course_id = course["id"]
-    course_name = course["name"]
+    module = course.get("module") or {}
+    # Named in every Review prompt, so questions are set on the module.
+    course_name = f"{course['name']}, {module['title']}" if module else course["name"]
     difficulty_descriptors = course.get("difficulty_descriptors") or {}
 
     def _now_iso():
@@ -1006,6 +1015,7 @@ async def _do_mode_session_turn(
             course_id=course_id,
             course_name=course_name,
             difficulty_descriptors=difficulty_descriptors,
+            module_id=module.get("id"),
             asked=asked_so_far,
         ),
         timeout=float(os.getenv("REVIEW_QUESTION_TIMEOUT_SECONDS", "55")),

@@ -522,6 +522,7 @@ async def generate_review_item(
     course_name: str,
     difficulty_descriptors: Dict[str, Any],
     asked: Optional[List[Dict[str, Any]]] = None,
+    module_id: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Generate one structured review item grounded in retrieved reference material.
 
@@ -553,6 +554,7 @@ async def generate_review_item(
         top_k=top_k,
         question_format=session_type,
         difficulty=difficulty,
+        module_id=module_id,
     )
 
     ref = "\n".join(contexts)
@@ -835,6 +837,7 @@ async def generate_application_scenario(
     course_id: str,
     course_name: str,
     difficulty_descriptors: Dict[str, Any],
+    module_id: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Generate a structured multi-step assessment scenario grounded in retrieved reference.
 
@@ -861,6 +864,7 @@ async def generate_application_scenario(
         course_id=course_id,
         top_k=6,
         difficulty=difficulty,
+        module_id=module_id,
     )
 
     ref = "\n".join(contexts)

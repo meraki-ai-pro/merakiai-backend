@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from typing import Literal
+from uuid import UUID
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
@@ -24,6 +25,7 @@ from app.ai.ingestion.service import (
 from app.ai.ingestion.video import VIDEO_CONTENT_TYPES, YOUTUBE_HOSTS, caption_words, youtube_video_id
 from app.ai.rag.visibility import invalidate as invalidate_visibility
 from app.core import audit
+from app.core.course_modules import require_module
 from app.core.auth import assert_course_owner, lecturer_guard
 from app.db.supabase import get_supabase
 from app.media.storage_service import COURSE_VIDEOS_BUCKET, _safe_segment
@@ -60,6 +62,8 @@ class KnowledgeUpdate(BaseModel):
     # live on the document row and are read at query time.
     difficulty: Literal["basic", "intermediate", "advanced"] | None = None
     question_formats: list[Literal["mcq", "fill_blank", "short_answer"]] | None = None
+    # Sent as null, the file goes back to the course as a whole.
+    module_id: UUID | None = None
 
 
 class VideoAdd(BaseModel):
@@ -72,6 +76,7 @@ class VideoAdd(BaseModel):
     difficulty: str = "basic"
     topic: str | None = None
     is_published: bool = False
+    module_id: UUID | None = None
 
 
 class TestQuery(BaseModel):
@@ -99,9 +104,12 @@ def list_knowledge(course_id: str, user=Depends(lecturer_guard)):
         )
 
     try:
-        rows = _fetch(f"{_LIST_COLUMNS}, question_formats")
-    except Exception:  # noqa: BLE001 — sql/013 may not be applied yet
-        rows = _fetch(_LIST_COLUMNS)
+        rows = _fetch(f"{_LIST_COLUMNS}, question_formats, module_id")
+    except Exception:  # noqa: BLE001 — sql/033 may not be applied yet
+        try:
+            rows = _fetch(f"{_LIST_COLUMNS}, question_formats")
+        except Exception:  # noqa: BLE001 — nor sql/013
+            rows = _fetch(_LIST_COLUMNS)
 
     return {"documents": [r for r in rows if not r.get("deleted_at")]}
 
@@ -124,6 +132,7 @@ async def upload_knowledge(
     # can be turned into. Comma-separated; omitted means "any".
     question_formats: str | None = None,
     is_published: bool = False,
+    module_id: UUID | None = None,
     user=Depends(lecturer_guard),
 ):
     """Upload a knowledge file.
@@ -140,6 +149,8 @@ async def upload_knowledge(
     knowledge base the first time a lecturer tagged one file.
     """
     assert_course_owner(user, course_id)
+    if module_id:
+        require_module(course_id, str(module_id))
 
     ext = (file.filename or "").rsplit(".", 1)[-1].lower()
     if ext not in _ALLOWED_EXTENSIONS:
@@ -193,6 +204,7 @@ async def upload_knowledge(
         is_published=is_published,
         topic=topic,
         question_formats=formats,
+        extra={"module_id": str(module_id)} if module_id else None,
     )
 
     audit.record(
@@ -202,6 +214,7 @@ async def upload_knowledge(
             "filename": file.filename, "target_modes": modes,
             "is_published": is_published, "topic": topic,
             "difficulty": difficulty, "question_formats": formats,
+            "module_id": str(module_id) if module_id else None,
         },
         request=request,
     )
@@ -218,6 +231,8 @@ def add_video(course_id: str, payload: VideoAdd, request: Request, user=Depends(
     large through this process), then calls ``/{document_id}/video-uploaded``.
     """
     assert_course_owner(user, course_id)
+    if payload.module_id:
+        require_module(course_id, str(payload.module_id))
     if bool(payload.filename) == bool(payload.link):
         raise HTTPException(status_code=400, detail="Send a filename to upload, or a link — one of the two.")
     if payload.filename:
@@ -250,7 +265,10 @@ def add_video(course_id: str, payload: VideoAdd, request: Request, user=Depends(
             payload.title or payload.filename or ("YouTube video" if is_youtube else payload.link), course_id, "knowledge",
             payload.default_mode, payload.difficulty, "1", user["id"],
             target_modes=modes, is_published=payload.is_published, topic=payload.topic,
-            extra={"media_url": payload.link} if payload.link else None,
+            extra={
+                **({"media_url": payload.link} if payload.link else {}),
+                **({"module_id": str(payload.module_id)} if payload.module_id else {}),
+            },
             initial_status="ready" if is_youtube else "processing",
         )
     except ValueError as exc:
@@ -397,9 +415,14 @@ def update_knowledge(
     """Publish, unpublish, retitle, retopic or retag a file."""
     assert_course_owner(user, course_id)
 
-    updates = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    updates = {
+        k: v for k, v in payload.model_dump(mode="json", exclude_unset=True).items()
+        if v is not None or k == "module_id"
+    }
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
+    if updates.get("module_id"):
+        require_module(course_id, updates["module_id"])
 
     sb = get_supabase()
     before = (

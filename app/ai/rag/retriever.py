@@ -39,7 +39,7 @@ from openai import AsyncOpenAI
 
 from app.ai.ingestion.namespaces import search_namespaces
 from app.ai.rag import embedding_cache
-from app.ai.rag.visibility import visible_document_ids
+from app.ai.rag.visibility import module_document_ids, visible_document_ids
 from app.core.events import RETRIEVAL_EMPTY, emit
 from app.core.pinecone import get_index
 from app.db.supabase import get_async_supabase
@@ -594,6 +594,24 @@ def _dedupe_by_parent(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
     return best
 
 
+# How much better (cosine) the rest of the course must match a Learn question
+# before it is answered from outside the student's module.
+# ponytail: one margin for every course; tune it from real questions if students
+# say the tutor strays from the module, or will not leave it.
+_MODULE_MARGIN = float(os.getenv("RAG_MODULE_MARGIN", "0.08"))
+
+
+def _prefer_module(module_chunks: List[RetrievedChunk], course_chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
+    """The module's passages, unless the course has a clearly better match."""
+    if not module_chunks:
+        return course_chunks
+    if not course_chunks:
+        return module_chunks
+    best_module = max(c.dense_score for c in module_chunks)
+    best_course = max(c.dense_score for c in course_chunks)
+    return course_chunks if best_course - best_module > _MODULE_MARGIN else module_chunks
+
+
 async def retrieve(
     query: str,
     mode: str,
@@ -602,6 +620,7 @@ async def retrieve(
     candidates: int | None = None,
     question_format: str | None = None,
     difficulty: str | None = None,
+    module_id: str | None = None,
 ) -> List[RetrievedChunk]:
     """Hybrid retrieval with fusion, optional re-ranking, and attribution.
 
@@ -609,6 +628,11 @@ async def retrieve(
     mode selector. They prefer documents the lecturer tagged to match and fall
     back to everything visible when nothing does — see
     app/ai/rag/visibility.prefer.
+
+    ``module_id`` is the module the student chose on a structured course. A
+    Learn question is answered from it unless the rest of the course matches
+    clearly better. Review never leaves it: the generator writes the query
+    there, not the student, so a better match elsewhere means nothing.
     """
     mode = (mode or "learn").lower().strip()
     course_id = (course_id or "").strip()
@@ -622,11 +646,19 @@ async def retrieve(
     # Permission stack step 6. Runs concurrently with embedding rather than
     # before it — both are needed before the first Pinecone call, so serialising
     # them would add the DB round trip to time-to-first-token for nothing.
-    embedding, document_ids = await asyncio.gather(
+    async def _module_ids() -> List[str]:
+        if not module_id:
+            return []
+        return await module_document_ids(
+            course_id, mode, module_id, question_format=question_format, difficulty=difficulty
+        )
+
+    embedding, document_ids, module_ids = await asyncio.gather(
         embed_query(query),
         visible_document_ids(
             course_id, mode, question_format=question_format, difficulty=difficulty
         ),
+        _module_ids(),
     )
 
     if document_ids is not None and not document_ids:
@@ -638,12 +670,10 @@ async def retrieve(
 
     # Both namespace generations are searched concurrently, so the fallback
     # costs no extra wall-clock time.
-    per_namespace = await asyncio.gather(
-        *[
-            _query_namespace(embedding, ns, mode, pool_size, document_ids)
-            for ns in namespaces
-        ]
-    )
+    async def _search(ids: List[str] | None) -> List[List[RetrievedChunk]]:
+        return await asyncio.gather(
+            *[_query_namespace(embedding, ns, mode, pool_size, ids) for ns in namespaces]
+        )
 
     # search_namespaces() orders the current generation first. Take the first
     # generation that returns anything and ignore the rest — the legacy
@@ -652,7 +682,16 @@ async def retrieve(
     # passage in one pool, and because legacy vectors carry no provenance it
     # would also suppress citations (§7.3.3) for a course that has in fact been
     # re-ingested.
-    chunks_for_generation = next((chunks for chunks in per_namespace if chunks), [])
+    def _current(per_namespace: List[List[RetrievedChunk]]) -> List[RetrievedChunk]:
+        return next((chunks for chunks in per_namespace if chunks), [])
+
+    if not module_ids:
+        chunks_for_generation = _current(await _search(document_ids))
+    elif mode == "learn":
+        in_module, in_course = await asyncio.gather(_search(module_ids), _search(document_ids))
+        chunks_for_generation = _prefer_module(_current(in_module), _current(in_course))
+    else:
+        chunks_for_generation = _current(await _search(module_ids)) or _current(await _search(document_ids))
 
     pool: List[RetrievedChunk] = []
     seen_ids: set = set()
@@ -713,6 +752,7 @@ async def retrieve_context(
     top_k: int = 5,
     question_format: str | None = None,
     difficulty: str | None = None,
+    module_id: str | None = None,
 ) -> List[str]:
     """Backwards-compatible retrieval returning plain context strings.
 
@@ -728,5 +768,6 @@ async def retrieve_context(
         top_k=top_k,
         question_format=question_format,
         difficulty=difficulty,
+        module_id=module_id,
     )
     return [chunk.context_text for chunk in chunks]

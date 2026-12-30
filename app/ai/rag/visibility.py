@@ -82,6 +82,11 @@ def _current_generation(course_id: str) -> str | None:
         return None
 
 
+_SELECT_MODULES = (
+    "id, is_published, target_modes, status, deleted_at, difficulty, question_formats, module_id"
+)
+
+# Before sql/033.
 _SELECT = "id, is_published, target_modes, status, deleted_at, difficulty, question_formats"
 
 # The columns as they were before sql/013. Selecting a column Postgres does not
@@ -106,18 +111,19 @@ def _fetch(course_id: str, mode: str) -> list[dict] | None:
             .eq("course_id", course_id).execute().data or []
         )
 
-    try:
-        rows = _query(_SELECT)
-    except Exception:  # noqa: BLE001 — sql/013 may not be applied
+    for columns in (_SELECT_MODULES, _SELECT, _SELECT_LEGACY):
         try:
-            rows = _query(_SELECT_LEGACY)
-        except Exception as exc:  # noqa: BLE001 — columns may not exist at all
-            logger.warning(
-                "Visibility lookup failed for course=%s; retrieving unfiltered. "
-                "Apply 006_add_mode_aware_publishable_documents.sql: %s",
-                course_id, exc,
-            )
-            return None
+            rows = _query(columns)
+            break
+        except Exception as exc:  # noqa: BLE001 — sql/033 or sql/013 may not be applied
+            error = exc
+    else:  # the columns may not exist at all
+        logger.warning(
+            "Visibility lookup failed for course=%s; retrieving unfiltered. "
+            "Apply 006_add_mode_aware_publishable_documents.sql: %s",
+            course_id, error,
+        )
+        return None
 
     if not rows:
         return None
@@ -142,6 +148,10 @@ def _fetch(course_id: str, mode: str) -> list[dict] | None:
         if modes and mode not in modes:
             filtered = True
             continue
+
+        if row.get("module_id"):
+            # Nothing is hidden, but module_document_ids() needs the rows.
+            filtered = True
 
         visible.append(row)
 
@@ -240,6 +250,21 @@ async def visible_document_ids(
         r["id"]
         for r in prefer(rows, question_format=question_format, difficulty=difficulty)
     ]
+
+
+async def module_document_ids(
+    course_id: str,
+    mode: str,
+    module_id: str,
+    *,
+    question_format: str | None = None,
+    difficulty: str | None = None,
+) -> list[str]:
+    """The visible documents placed in one module. Empty when it has none for
+    this mode, and the caller then teaches from the whole course."""
+    rows = await asyncio.to_thread(_lookup, course_id, mode)
+    mine = [r for r in rows or [] if r.get("module_id") == module_id]
+    return [r["id"] for r in prefer(mine, question_format=question_format, difficulty=difficulty) or []]
 
 
 def invalidate(course_id: str | None = None) -> None:

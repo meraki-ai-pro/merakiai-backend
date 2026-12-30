@@ -221,11 +221,12 @@ async def ingest_document(
     is_published: bool = True,
     topic: str | None = None,
     question_formats: list[str] | None = None,
+    extra: dict | None = None,
 ):
     doc = register_document(
         file.filename, course_id, doc_type, default_mode, difficulty, version, user_id,
         target_modes=target_modes, is_published=is_published, topic=topic,
-        question_formats=question_formats,
+        question_formats=question_formats, extra=extra,
     )
     document_id = doc["id"]
     doc_type, default_mode, difficulty = doc["doc_type"], doc["default_mode"], doc["difficulty"]

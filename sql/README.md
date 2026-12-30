@@ -45,7 +45,8 @@ set is safe.
 | 029 | exam_integrity_reviews | Instructor integrity decisions, deductions and release-gated student feedback (required by exam results endpoints) |
 | 030 | close_attempt_read_leak | Drops the policy that let students read their own attempts before release |
 | 031 | staff_withdrawal_blocks_code_reentry | An instructor's withdrawal survives the class invite code |
-| 032 | assessment_extra_time | Extra minutes for a student on one assessment; no row = their usual allowance |
+| 032 | assessment_extra_time | **Unused** since 2026-12-29: extra time is course-wide again (`enrolments.extra_time_minutes`, 022). New databases can skip it |
+| 033 | course_modules | Structured courses: `courses.is_structured`, `course_modules`, and `module_id` on documents, assessments and sessions |
 
 ## Dependencies worth knowing
 

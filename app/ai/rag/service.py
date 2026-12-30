@@ -33,6 +33,7 @@ async def query_rag(
     images: Optional[List[Dict[str, str]]] = None,
     academic_level: Optional[str] = None,
     previous_help: Optional[int] = None,
+    module: Optional[Dict[str, str]] = None,
 ) -> Union[Dict[str, Any], Dict[str, str]]:
     """Full RAG pipeline for a single conversational turn.
 
@@ -49,6 +50,9 @@ async def query_rag(
     ``on_sources(sources)`` is invoked once retrieval settles, before generation
     starts, so the client can render what the answer is being built from while
     it is still being written.
+
+    ``module`` is ``{"id", "title"}`` of the module the student chose on a
+    structured course, or None.
 
     ``images`` carries validated base64 blocks for multimodal turns (a student
     photographing handwritten work). Note that retrieval still runs on
@@ -72,6 +76,7 @@ async def query_rag(
         mode=mode,
         course_id=course_id,
         top_k=top_k,
+        module_id=module["id"] if module else None,
     )
 
     # Corrective RAG. One rewrite-and-retry when the first pass looks weak;
@@ -99,7 +104,8 @@ async def query_rag(
             if rewritten == user_message:
                 return None
             retried = await retrieve(
-                query=rewritten, mode=mode, course_id=course_id, top_k=top_k
+                query=rewritten, mode=mode, course_id=course_id, top_k=top_k,
+                module_id=module["id"] if module else None,
             )
             return retried, crag.assess(retried)
 
@@ -174,6 +180,7 @@ async def query_rag(
         academic_level=academic_level,
         insufficient_context=crag._enabled() and verdict.should_admit_failure,
         previous_help=previous_help,
+        module_title=module["title"] if module else None,
     )
 
     if on_progress is not None:

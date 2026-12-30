@@ -9,7 +9,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.core import audit
+from app.core import audit, course_modules
 from app.core.academic_levels import AcademicLevel, as_options, normalise
 from app.core.auth import ADMIN_ROLES, assert_course_owner, lecturer_guard
 from app.db.supabase import get_supabase
@@ -35,6 +35,8 @@ class CourseCreate(BaseModel):
     # archetype (app/media/render/routing.py), so "BSc Biology" and "Chemistry
     # II" both work and neither locks the course into one renderer.
     subject: str | None = Field(None, max_length=120)
+    # Structured = split into modules (sql/033). 0 = free-flowing.
+    module_count: int = Field(0, ge=0, le=course_modules.MAX_MODULES)
 
 
 class CourseUpdate(BaseModel):
@@ -45,6 +47,8 @@ class CourseUpdate(BaseModel):
     academic_level: AcademicLevel | None = None
     practice_mode_enabled: bool | None = None
     subject: str | None = Field(None, max_length=120)
+    # Switching back to free-flowing hides the modules; it does not delete them.
+    is_structured: bool | None = None
 
 
 def _owned_filter(query, user: dict):
@@ -123,7 +127,9 @@ def create_course(payload: CourseCreate, request: Request, user=Depends(lecturer
         raise HTTPException(status_code=409, detail=f"Course '{payload.id}' already exists")
 
     row = {
-        **payload.model_dump(),
+        **payload.model_dump(exclude={"module_count"}),
+        # Left out when free-flowing, so a database without sql/033 still accepts it.
+        **({"is_structured": True} if payload.module_count else {}),
         # Accepts "Level 200", "L200" or "200" — a lecturer should not have to
         # learn our slug format to fill in a form.
         "academic_level": normalise(payload.academic_level),
@@ -131,9 +137,16 @@ def create_course(payload: CourseCreate, request: Request, user=Depends(lecturer
         # lecturer could create a course owned by someone else.
         "owner_id": user["id"],
     }
-    created = sb.table("courses").insert(row).execute().data
+    try:
+        created = sb.table("courses").insert(row).execute().data
+    except Exception as exc:  # noqa: BLE001
+        if "is_structured" in str(exc):
+            raise HTTPException(status_code=503, detail=course_modules.MIGRATION_HINT) from exc
+        raise
     if not created:
         raise HTTPException(status_code=500, detail="Failed to create course")
+    if payload.module_count:
+        course_modules.add_modules(payload.id, payload.module_count)
 
     audit.record(
         actor=user, action="course.create", resource_type="course",
@@ -168,7 +181,12 @@ def update_course(
 
     sb = get_supabase()
     before = sb.table("courses").select("*").eq("id", course_id).execute().data
-    updated = sb.table("courses").update(updates).eq("id", course_id).execute().data
+    try:
+        updated = sb.table("courses").update(updates).eq("id", course_id).execute().data
+    except Exception as exc:  # noqa: BLE001
+        if "is_structured" in str(exc):
+            raise HTTPException(status_code=503, detail=course_modules.MIGRATION_HINT) from exc
+        raise
     if not updated:
         raise HTTPException(status_code=404, detail="Course not found")
 

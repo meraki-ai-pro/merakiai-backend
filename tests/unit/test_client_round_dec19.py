@@ -1,5 +1,7 @@
-"""Client round 2026-12-19: assessment rename/delete/extra time, and a student
+"""Client round 2026-12-19: assessment rename/delete, and a student
 count that leaves the instructor out."""
+
+from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -84,21 +86,24 @@ class TestReuseTitle:
         assert saved["title"] == expected
 
 
-class TestExtraTimePerAssessment:
-    ENROLMENTS = [{"course_id": "c", "student_id": "a", "extra_time_minutes": 15}]
+class TestExtraTimeIsCourseWide:
+    """2026-12-29: the client took extra time back out of single assessments."""
 
-    def test_the_figure_on_the_assessment_wins_even_when_it_is_zero(self, use):
-        use(enrolments=self.ENROLMENTS,
-            assessment_extra_time=[{"assessment_id": "e1", "student_id": "a", "extra_time_minutes": 0}])
-        assert exams._extra_time_for(PAPER, "a") == 0
-
-    def test_otherwise_the_usual_allowance_applies(self, use):
-        use(enrolments=self.ENROLMENTS, assessment_extra_time=[])
-        assert exams._extra_time_for(PAPER, "a") == 15
-
-    def test_a_missing_migration_keeps_the_usual_allowance(self, use):
-        use(enrolments=self.ENROLMENTS)
-        assert exams._extra_time_for(PAPER, "a") == 15
+    def test_one_allowance_applies_to_every_timed_assessment(self, use, monkeypatch):
+        monkeypatch.setattr(exams, "require_enrolment", lambda *_: None)
+        db = use(assessments=[{**PAPER, "time_limit_minutes": 60}],
+                 enrolments=[{"course_id": "c", "student_id": "a", "extra_time_minutes": 15}],
+                 # A leftover sql/032 row must not override it.
+                 assessment_extra_time=[{"assessment_id": "e1", "student_id": "a", "extra_time_minutes": 0}],
+                 assessment_starts=[{"assessment_id": "e1", "student_id": "a",
+                                     "started_at": (exams._now() - timedelta(minutes=70)).isoformat()}],
+                 assessment_questions=[{"id": "q", "assessment_id": "e1"}], assessment_attempts=[])
+        # 70 minutes into a 60-minute paper: only the +15 keeps it open.
+        exams._prepare_submission("e1", {"id": "a"})
+        db.rows["enrolments"][0]["extra_time_minutes"] = 0
+        with pytest.raises(HTTPException) as exc:
+            exams._prepare_submission("e1", {"id": "a"})
+        assert exc.value.status_code == 403
 
 
 class TestInstructorIsNotAStudent:

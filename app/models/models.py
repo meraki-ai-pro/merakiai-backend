@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from pydantic import AnyHttpUrl, BaseModel, EmailStr, Field
 
 
@@ -5,6 +7,8 @@ class SessionCreateRequest(BaseModel):
     course_id: str = Field(..., max_length=100)
     mode: str = Field("learn", max_length=50)
     prefers_video: bool = False
+    # The module to study on a structured course; omitted = the whole course.
+    module_id: UUID | None = None
 
 
 class RagTurnRequest(BaseModel):

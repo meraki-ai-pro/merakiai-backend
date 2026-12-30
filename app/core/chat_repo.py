@@ -42,6 +42,26 @@ async def get_course_info(course_id: str) -> Dict[str, Any]:
     return res.data[0]
 
 
+async def get_session_module(session_id: str) -> Optional[Dict[str, str]]:
+    """``{"id", "title"}`` of the module this chat is on, or None: no module
+    chosen, or the course has gone back to free-flowing."""
+    supabase = await get_async_supabase()
+    try:
+        res = await (
+            supabase.table("sessions")
+            .select("course_modules(id, title, courses(is_structured))")
+            .eq("id", session_id)
+            .execute()
+        )
+    except Exception as exc:  # noqa: BLE001 — sql/033 not applied: no modules
+        logger.debug("Module unavailable for session=%s: %s", session_id, exc)
+        return None
+    module = res.data[0].get("course_modules") if res.data else None
+    if not module or not (module.get("courses") or {}).get("is_structured"):
+        return None
+    return {"id": module["id"], "title": module["title"]}
+
+
 async def get_session_prefers_video(session_id: str) -> bool:
     """Get prefers_video for a session. Returns False if session doesn't exist."""
     supabase = await get_async_supabase()
