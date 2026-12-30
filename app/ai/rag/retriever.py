@@ -621,6 +621,7 @@ async def retrieve(
     question_format: str | None = None,
     difficulty: str | None = None,
     module_id: str | None = None,
+    strict_module: bool = False,
 ) -> List[RetrievedChunk]:
     """Hybrid retrieval with fusion, optional re-ranking, and attribution.
 
@@ -633,6 +634,9 @@ async def retrieve(
     Learn question is answered from it unless the rest of the course matches
     clearly better. Review never leaves it: the generator writes the query
     there, not the student, so a better match elsewhere means nothing.
+
+    ``strict_module`` reads that module's files or nothing, for writing its
+    Self-Test. It wants breadth, so the matches are not re-ranked.
     """
     mode = (mode or "learn").lower().strip()
     course_id = (course_id or "").strip()
@@ -685,7 +689,9 @@ async def retrieve(
     def _current(per_namespace: List[List[RetrievedChunk]]) -> List[RetrievedChunk]:
         return next((chunks for chunks in per_namespace if chunks), [])
 
-    if not module_ids:
+    if strict_module:
+        chunks_for_generation = _current(await _search(module_ids)) if module_ids else []
+    elif not module_ids:
         chunks_for_generation = _current(await _search(document_ids))
     elif mode == "learn":
         in_module, in_course = await asyncio.gather(_search(module_ids), _search(document_ids))
@@ -733,7 +739,7 @@ async def retrieve(
 
     # Re-rank a shortlist rather than the whole pool — cost scales with input.
     shortlist = ranked[: max(top_k * 3, top_k)]
-    selected = await _maybe_rerank(query, shortlist, top_k)
+    selected = shortlist[:top_k] if strict_module else await _maybe_rerank(query, shortlist, top_k)
 
     for position, chunk in enumerate(selected, start=1):
         chunk.citation = position

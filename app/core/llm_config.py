@@ -63,6 +63,13 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.0,
         "max_tokens": 16000,
     },
+    # A module's Self-Test bank, five questions at a time. A wrong answer key
+    # would damage the study's data, so not the smallest model.
+    "self_test_generation": {
+        "model": "claude-sonnet-4-6",
+        "temperature": 0.3,
+        "max_tokens": 6000,
+    },
     # Suggesting a mark for one short answer. Deterministic, because the same
     # answer must not earn different marks for two students; a lecturer
     # confirms every suggestion before results are released.
