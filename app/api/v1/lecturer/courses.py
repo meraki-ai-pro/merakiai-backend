@@ -49,6 +49,8 @@ class CourseUpdate(BaseModel):
     subject: str | None = Field(None, max_length=120)
     # Switching back to free-flowing hides the modules; it does not delete them.
     is_structured: bool | None = None
+    # Self-Test instead of Review (sql/034). Turning it off brings Review back.
+    study_mode: bool | None = None
 
 
 def _owned_filter(query, user: dict):
@@ -181,9 +183,21 @@ def update_course(
 
     sb = get_supabase()
     before = sb.table("courses").select("*").eq("id", course_id).execute().data
+    after = {**(before[0] if before else {}), **updates}
+    if after.get("study_mode") and not after.get("is_structured"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Study mode needs the course split into modules first."
+                if "study_mode" in updates
+                else "Study mode needs modules. Turn off Study mode first."
+            ),
+        )
     try:
         updated = sb.table("courses").update(updates).eq("id", course_id).execute().data
     except Exception as exc:  # noqa: BLE001
+        if "study_mode" in str(exc):
+            raise HTTPException(status_code=503, detail=course_modules.STUDY_MIGRATION_HINT) from exc
         if "is_structured" in str(exc):
             raise HTTPException(status_code=503, detail=course_modules.MIGRATION_HINT) from exc
         raise

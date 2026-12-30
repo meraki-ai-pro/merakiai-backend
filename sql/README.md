@@ -47,6 +47,7 @@ set is safe.
 | 031 | staff_withdrawal_blocks_code_reentry | An instructor's withdrawal survives the class invite code |
 | 032 | assessment_extra_time | **Unused** since 2026-12-29: extra time is course-wide again (`enrolments.extra_time_minutes`, 022). New databases can skip it |
 | 033 | course_modules | Structured courses: `courses.is_structured`, `course_modules`, and `module_id` on documents, assessments and sessions |
+| 034 | study_mode | Dissertation study: `courses.study_mode`, `course_modules.self_test_open`, and the Self-Test questions, attempts and sets. **Not applied to the live database yet** (2026-12-30) |
 
 ## Dependencies worth knowing
 

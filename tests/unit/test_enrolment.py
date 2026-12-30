@@ -134,13 +134,16 @@ class TestStaffBypass:
 
 
 class TestModeGating:
-    @pytest.mark.parametrize("mode", ["learn", "review"])
-    def test_ungated_modes_never_query(self, monkeypatch, mode):
+    def test_learn_never_queries(self, monkeypatch):
         def boom():
             raise AssertionError("should not have queried courses")
 
         monkeypatch.setattr(en, "get_supabase", boom)
-        require_mode_enabled("maths-101", mode)
+        require_mode_enabled("maths-101", "learn")
+
+    def test_review_ignores_the_scenario_switch(self, rows):
+        rows([{"id": "maths-101", "practice_mode_enabled": False}])
+        require_mode_enabled("maths-101", "review")
 
     def test_application_blocked_when_disabled(self, rows):
         rows([{"id": "maths-101", "practice_mode_enabled": False}])

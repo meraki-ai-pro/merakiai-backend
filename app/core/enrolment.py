@@ -151,17 +151,40 @@ def _status_message(current: str) -> str:
     }.get(current, "You do not have access to this course.")
 
 
+def is_study_course(course_id: str) -> bool:
+    """Whether the course offers Self-Test instead of Review (sql/034).
+
+    Its own query, so a database without the column loses nothing else.
+    """
+    try:
+        rows = (
+            get_supabase().table("courses").select("study_mode")
+            .eq("id", course_id).execute().data
+        )
+    except Exception as exc:  # noqa: BLE001 — sql/034 not applied: no course is one
+        logger.debug("study_mode unavailable for course=%s: %s", course_id, exc)
+        return False
+    return bool(rows and rows[0].get("study_mode"))
+
+
 def require_mode_enabled(course_id: str, mode: str) -> None:
     """Check 4 of the permission stack — Permission Checks §3.3.
 
-    Only Application mode is gated. Learn and Review are always available to an
-    enrolled student.
+    Learn is always available to an enrolled student. Review and Application
+    are replaced by Self-Test on a study course; elsewhere Review is always
+    available and Application can be switched off per course.
 
     Fails OPEN if the column is missing, so this can be deployed before
     sql/003_add_lecturer_role_and_course_ownership.sql without locking every
     student out of Application mode mid-pilot.
     """
-    if (mode or "").lower().strip() != "application":
+    mode = (mode or "").lower().strip()
+    if mode in ("review", "application") and is_study_course(course_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This course uses Self-Test instead of Review.",
+        )
+    if mode != "application":
         return
 
     try:

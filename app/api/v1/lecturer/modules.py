@@ -99,7 +99,11 @@ def delete_course_module(course_id: str, module_id: UUID, request: Request, user
     """The module's files, assessments and chats stay on the course (sql/033)."""
     assert_course_owner(user, course_id)
     before = _one(course_id, module_id)
-    get_supabase().table("course_modules").delete().eq("id", str(module_id)).execute()
+    try:
+        get_supabase().table("course_modules").delete().eq("id", str(module_id)).execute()
+    except Exception as exc:
+        course_modules.refuse_if_self_tested(exc, "this module's")
+        raise
     invalidate_visibility(course_id)
     audit.record(
         actor=user, action="module.delete", resource_type="course_module",

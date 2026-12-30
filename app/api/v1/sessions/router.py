@@ -10,6 +10,7 @@ from app.core.rate_limit import rate_limit
 from app.core.auth import auth_guard
 from app.core.enrolment import (
     PARTICIPATING_STATUSES,
+    is_study_course,
     list_enrolled_course_ids,
     require_enrolment,
     require_mode_enabled,
@@ -287,9 +288,13 @@ def create_session(
 
 @router.get("/modules/{course_id}")
 def list_course_modules(course_id: str, user=Depends(auth_guard)):
-    """The modules a student may study, all open. Empty on a free-flowing course."""
+    """The modules a student may study, all open. Empty on a free-flowing course.
+    ``study_mode`` tells the browser to offer Self-Test instead of Review."""
     require_enrolment(user, course_id)
-    return {"modules": course_modules.modules_for_student(course_id)}
+    return {
+        "modules": course_modules.modules_for_student(course_id),
+        "study_mode": is_study_course(course_id),
+    }
 
 
 @router.get("/activities/{course_id}")

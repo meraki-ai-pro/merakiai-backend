@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from app.core.academic_levels import AcademicLevel
 from app.core.auth import LECTURER_ROLES, admin_guard
+from app.core.course_modules import refuse_if_self_tested
 from app.db.supabase import get_supabase
 
 router = APIRouter(prefix="/courses", tags=["Admin – Courses"])
@@ -134,7 +135,11 @@ def delete_course(course_id: str, user=Depends(admin_guard)):
             detail=f"Course has {docs.count} document(s). Delete all documents first.",
         )
 
-    res = sb.table("courses").delete().eq("id", course_id).execute()
+    try:
+        res = sb.table("courses").delete().eq("id", course_id).execute()
+    except Exception as exc:
+        refuse_if_self_tested(exc, "this course's")
+        raise
     if not res.data:
         raise HTTPException(status_code=404, detail="Course not found")
     return {"status": "ok", "deleted_course_id": course_id}

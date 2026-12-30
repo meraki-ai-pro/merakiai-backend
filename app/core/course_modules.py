@@ -16,6 +16,7 @@ from app.db.supabase import get_supabase
 logger = logging.getLogger(__name__)
 
 MIGRATION_HINT = "Modules need database migration 033 (sql/033_course_modules.sql)."
+STUDY_MIGRATION_HINT = "Study mode needs database migration 034 (sql/034_study_mode.sql)."
 MAX_MODULES = 60
 
 
@@ -48,6 +49,15 @@ def add_modules(course_id: str, count: int = 1, title: str | None = None) -> lis
         for n in range(1, count + 1)
     ]).execute()
     return list_modules(course_id)
+
+
+def refuse_if_self_tested(exc: Exception, what: str) -> None:
+    """409 when a delete was stopped by Self-Test attempts (sql/034 keeps them)."""
+    if "self_test_attempts" in str(exc):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Participants have taken {what} Self-Test, so it cannot be deleted.",
+        ) from exc
 
 
 def require_module(course_id: str, module_id: str) -> None:
