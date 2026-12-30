@@ -165,6 +165,10 @@ def get_course(course_id: str, user=Depends(lecturer_guard)):
     course = sb.table("courses").select("*").eq("id", course_id).execute().data
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
+    if "study_mode" in course[0]:  # sql/034 applied
+        # Keeps the results downloadable once study mode is turned off again.
+        course[0]["has_self_tests"] = bool(
+            sb.table("self_test_attempts").select("id").eq("course_id", course_id).limit(1).execute().data)
     return {"course": course[0]}
 
 

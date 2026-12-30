@@ -17,6 +17,7 @@ from pydantic import BaseModel, EmailStr, Field
 from app.core import audit
 from app.core.auth import assert_course_owner, lecturer_guard
 from app.core.enrolment import ALL_STATUSES, generate_invite_code
+from app.core.participants import display_profile
 from app.core.roster import RosterFormatError, parse_roster
 from app.api.v1.lecturer.data_center import safe_cell
 from app.db.supabase import get_supabase
@@ -498,7 +499,7 @@ def export_students(course_id: str, user=Depends(lecturer_guard)):
         sb.table("users").select("id, email, first_name, last_name")
         .in_("id", ids).execute().data or []
     ) if ids else []
-    by_id = {p["id"]: p for p in profiles}
+    by_id = {p["id"]: display_profile(p) for p in profiles}
 
     buf = io.StringIO()
     writer = csv.writer(buf)

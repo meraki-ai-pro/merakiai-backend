@@ -23,12 +23,15 @@ from typing import Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from app.core import self_test
 from app.core.auth import assert_course_owner, lecturer_guard
+from app.core.participants import display_profile
 from app.db.supabase import get_supabase
 
 router = APIRouter(prefix="/courses/{course_id}/data", tags=["Instructor – Data Center"])
 
-Dataset = Literal["students", "sessions", "conversations", "exam_results", "mastery", "activities", "engagement", "feedback"]
+Dataset = Literal["students", "sessions", "conversations", "exam_results", "mastery", "activities", "engagement", "feedback",
+                  "self_tests", "self_test_answers"]
 
 # Hard ceiling per download. A pilot course is far below it; past it the file
 # says it was cut rather than silently being incomplete.
@@ -73,12 +76,13 @@ def _people(sb, ids: set[str]) -> dict[str, dict]:
 
     A deleted student (app/core/lifecycle.py) is waiting to be purged; their
     rows must not leave the system in a download meanwhile. See _live().
+    Study participants come back as their ID, with no name or address.
     """
     if not ids:
         return {}
     rows = _in_batches(sorted(ids), lambda b: sb.table("users").select(
         "id, email, first_name, last_name, deleted_at").in_("id", b).execute().data or [])
-    return {r["id"]: r for r in rows}
+    return {r["id"]: display_profile(r) for r in rows}
 
 
 def _live(rows: list[dict], key: str, people: dict[str, dict]) -> list[dict]:
@@ -218,10 +222,73 @@ def _feedback(sb, course_id, lo, hi):
               r["created_at"]] for r in rows])
 
 
+def _self_test_attempts(sb, course_id, lo=None, hi=None):
+    """Attempts with their ``who`` (Participant ID) and ``module`` title filled in."""
+    rows = _fetch(lambda: sb.table("self_test_attempts").select("id, module_id, student_id, started_at")
+                  .eq("course_id", course_id), "started_at", lo, hi)
+    people = _people(sb, {r["student_id"] for r in rows})
+    modules = {m["id"]: m["title"] for m in
+               sb.table("course_modules").select("id, title").eq("course_id", course_id).execute().data or []}
+    return [{**r, "module": modules.get(r["module_id"]),
+             "who": (people.get(r["student_id"]) or {}).get("participant_id") or "Not a participant"}
+            for r in _live(rows, "student_id", people)]
+
+
+# These two never carry a name or an address, whoever the student is.
+
+def _self_tests(sb, course_id, lo, hi):
+    attempts = _self_test_attempts(sb, course_id, lo, hi)
+    marked: dict[str, list[dict]] = {}
+    for s in _in_batches([a["id"] for a in attempts], lambda b: sb.table("self_test_sets").select(
+            "attempt_id, set_no, difficulty, score, submitted_at").in_("attempt_id", b).order("set_no").execute().data or []):
+        if s.get("submitted_at"):
+            marked.setdefault(s["attempt_id"], []).append(s)
+    rows = []
+    for a in attempts:
+        sets = marked.get(a["id"], [])
+        # From the sets, not the saved total, which a dropped connection can leave unsaved.
+        done = len(sets) == self_test.SETS
+        by_no = {s["set_no"]: s for s in sets}
+        row = [a["student_id"], a["who"], a["module"], "Finished" if done else "In progress", a["started_at"],
+               sets[-1]["submitted_at"] if done else None, sum(s["score"] for s in sets) if done else None,
+               self_test.SETS * self_test.SET_SIZE]
+        for n in range(1, self_test.SETS + 1):
+            s = by_no.get(n)
+            row += [s["difficulty"].capitalize(), s["score"]] if s else [None, None]
+        for level in self_test.LEVELS:
+            at_level = [s["score"] for s in sets if s["difficulty"] == level]
+            row += [sum(at_level), len(at_level) * self_test.SET_SIZE]
+        rows.append(row)
+    return (["student_id", "participant_id", "module", "self_test_status", "started_at", "finished_at", "total_score", "out_of",
+             *(f"set_{n}_{part}" for n in range(1, self_test.SETS + 1) for part in ("level", "score")),
+             *(f"{level}_{part}" for level in self_test.LEVELS for part in ("correct", "attempted"))], rows)
+
+
+def _self_test_answers(sb, course_id, lo, hi):
+    attempts = {a["id"]: a for a in _self_test_attempts(sb, course_id)}
+    sets = [s for s in _in_batches(list(attempts), lambda b: _fetch(
+        lambda: sb.table("self_test_sets").select("attempt_id, set_no, difficulty, submitted_at, answers").in_("attempt_id", b),
+        "submitted_at", lo, hi)) if s.get("submitted_at")]
+    questions = {q["id"]: q for q in _in_batches(sorted({a["module_id"] for a in attempts.values()}), lambda b: sb.table(
+        "self_test_questions").select("id, difficulty, position, prompt, correct_answer").in_("module_id", b).execute().data or [], size=15)}
+    rows = []
+    for s in sorted(sets, key=lambda s: (attempts[s["attempt_id"]]["started_at"], s["attempt_id"], s["set_no"])):
+        a = attempts[s["attempt_id"]]
+        for n, answer in enumerate(s["answers"], start=1):
+            q = questions.get(answer["question_id"], {})
+            rows.append([a["student_id"], a["who"], a["module"], s["set_no"], n, s["difficulty"].capitalize(),
+                         f"{q['difficulty'].capitalize()} {q['position']}" if q else None,
+                         "Yes" if answer["correct"] else "No", answer.get("seconds"), s["submitted_at"],
+                         q.get("prompt"), answer["choice"], q.get("correct_answer")])
+    return (["student_id", "participant_id", "module", "set", "question_in_set", "question_level", "bank_question", "is_correct",
+             "seconds_to_answer", "submitted_at", "question_text", "answer_given", "correct_answer"], rows[:MAX_ROWS])
+
+
 DATASETS: dict[str, Callable] = {
     "students": _students, "sessions": _sessions, "conversations": _conversations,
     "exam_results": _exam_results, "mastery": _mastery, "activities": _activities,
     "engagement": _engagement, "feedback": _feedback,
+    "self_tests": _self_tests, "self_test_answers": _self_test_answers,
 }
 
 
@@ -239,6 +306,8 @@ _HEADERS = {
     "mastery_percent": "Mastery (%)", "attempts": "Review answers counted", "correct": "Correct answers",
     "required": "Required before other study", "kind": "Activity type", "activity": "Activity",
     "session_title": "Session title",
+    "participant_id": "Participant ID", "self_test_status": "Self-Test status", "finished_at": "Finished at (UTC)",
+    "question_level": "Level", "is_correct": "Correct",
     "nps": "Recommendation score (0 to 10)", "rating": "Rating", "event": "Event",
 }
 _LABELS = {"gs": "Guided scenario", "application": "Review", "practice": "Review", "todo": "Assigned", "done": "Completed",
@@ -257,7 +326,7 @@ _LABELS = {"gs": "Guided scenario", "application": "Review", "practice": "Review
            "enrolment.created": "Joined the course", "enrolment.changed": "Enrolment status changed"}
 # Needed to match rows across files, but not to read them: kept at the far right.
 _IDS = ("student_id", "session_id", "activity_id")
-_LONG_TEXT = {"student_message", "tutor_answer", "comment", "answer"}
+_LONG_TEXT = {"student_message", "tutor_answer", "comment", "answer", "question_text", "answer_given", "correct_answer"}
 
 
 def format_dataset(dataset: str, header: list[str], rows: list[list]) -> tuple[list[str], list[list]]:
@@ -321,6 +390,8 @@ _TITLES = {
     "activities": ("Assigned activities", "Lessons and practice you assigned, and whether they were done."),
     "engagement": ("Activity log", "One row per action recorded on the course."),
     "feedback": ("Feedback", "Ratings and comments left about the course."),
+    "self_tests": ("Self-Test results", "One row per participant per module."),
+    "self_test_answers": ("Self-Test answers", "One row per question a participant answered."),
 }
 
 # Only where the heading does not already say it.
@@ -338,6 +409,11 @@ _GUIDE = {
     "Review answers counted": "Graded answers behind the mastery figure. Fewer than five is a weak signal.",
     "Required before other study": "Yes when the student had to finish it before studying anything else.",
     "Recommendation score (0 to 10)": "How likely the student is to recommend Meraki. 10 is most likely.",
+    "Participant ID": "The ID the participant signs in with. \"Not a participant\" is any other account, such as a tester; leave those rows out of the analysis.",
+    "Self-Test status": "Finished: all 25 questions answered. In progress: stopped part-way, so there is no total.",
+    "Total score": "Out of 25. Participants who did well met harder questions, so compare the per-level columns too.",
+    "Bank question": "Which of the module's questions this was. The same reference is the same question for everyone.",
+    "Seconds to answer": "From the five questions appearing to the participant's last choice on this one, so it includes time spent on the others.",
     "Student ID": "Meraki's internal reference. Use it to match a student across files.",
     "Session ID": "Meraki's internal reference. Use it to match a session across files.",
     "Activity ID": "Meraki's internal reference for the activity.",
@@ -413,7 +489,7 @@ def build_workbook(dataset: str, course_name: str, period: str, header: list[str
             letter = get_column_letter(c)
             ws.column_dimensions[letter].width = (
                 60 if label in _LONG_LABELS else 26 if label in ("Student name", "Email", "Session title", "Topic", "Activity")
-                else 38 if label.endswith(" ID") else 18)
+                else 38 if label.endswith(" ID") and label != "Participant ID" else 18)
         for r, row in enumerate(body, at + 1):
             for c, value in enumerate(row, 1):
                 cell = put(ws, r, c, value)
@@ -428,7 +504,7 @@ def build_workbook(dataset: str, course_name: str, period: str, header: list[str
         ws.page_setup.orientation, ws.page_setup.fitToHeight = "landscape", 0
         ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
         ws.print_title_rows = f"{at}:{at}"
-        ws.freeze_panes = ws.cell(row=at + 1, column=2 if head[0] == "Student name" else 1)
+        ws.freeze_panes = ws.cell(row=at + 1, column=2 if head[0] in ("Student name", "Participant ID") else 1)
 
     summary = wb.active
     summary.title = "Summary"
@@ -456,7 +532,7 @@ def build_workbook(dataset: str, course_name: str, period: str, header: list[str
 
     guide = wb.create_sheet("Column guide")
     table(guide, "ColumnGuide", 1, ["Column", "What it means"],
-          [[h, _GUIDE[h]] for h in header if h in _GUIDE]
+          [[h, _GUIDE[h]] for h in header if h in _GUIDE and not (h == "Level" and dataset != "mastery")]
           + [["Dates and times", "All in UTC, which is the same as the time in Ghana."]])
     guide.column_dimensions["A"].width, guide.column_dimensions["B"].width = 32, 100
 

@@ -21,6 +21,7 @@ class Store:
 class _Query:
     def __init__(self, store, name, rows):
         self.store, self.name, self.rows = store, name, rows
+        self.window = slice(None)
         self.wheres, self.op, self.values, self.sorts, self.top = [], "select", None, [], None
 
     def select(self, *_a, **_k): return self
@@ -30,6 +31,9 @@ class _Query:
     def order(self, column, desc=False): self.sorts.append((column, desc)); return self
     def limit(self, n): self.top = n; return self
     def eq(self, column, value): self.wheres.append(lambda r: r.get(column) == value); return self
+    def gte(self, column, value): self.wheres.append(lambda r: (r.get(column) or "") >= value); return self
+    def lt(self, column, value): self.wheres.append(lambda r: r.get(column) is not None and r[column] < value); return self
+    def range(self, first, last): self.window = slice(first, last + 1); return self
     def in_(self, column, values): self.wheres.append(lambda r: r.get(column) in values); return self
     def is_(self, column, _null): self.wheres.append(lambda r: r.get(column) is None); return self
 
@@ -53,5 +57,5 @@ class _Query:
             elif self.op == "delete":
                 self.rows[:] = [r for r in self.rows if r not in found]
         for column, desc in reversed(self.sorts):
-            found.sort(key=lambda r: r[column], reverse=desc)
-        return type("R", (), {"data": [dict(r) for r in found[: self.top]]})()
+            found.sort(key=lambda r: (r.get(column) is None, r.get(column)), reverse=desc)
+        return type("R", (), {"data": [dict(r) for r in found[: self.top][self.window]]})()

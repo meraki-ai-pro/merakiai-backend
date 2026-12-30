@@ -42,6 +42,7 @@ from app.core.course_modules import require_module
 from app.core.rate_limit import rate_limit
 from app.core.auth import assert_course_owner, auth_guard, lecturer_guard
 from app.core.enrolment import require_enrolment
+from app.core.participants import display_profile
 from app.db.supabase import get_supabase
 
 logger = logging.getLogger(__name__)
@@ -417,7 +418,7 @@ def _names(user_ids: list[str]) -> dict[str, dict]:
             "name": " ".join(p for p in (r.get("first_name"), r.get("last_name")) if p) or r.get("email"),
             "email": r.get("email"),
         }
-        for r in rows
+        for r in map(display_profile, rows)
     }
 
 
