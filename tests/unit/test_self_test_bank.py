@@ -79,6 +79,7 @@ class TestWhatGetsIn:
         raw(correct_answer="Something else"),
         raw(question="  "),
         raw(options={"A": "A value approached", "B": "A slope", "C": "An area", "D": "All of the above"}),
+        raw(question="According to the reference material, what is a limit?"),
         "not a question", None,
     ])
     def test_bad_questions_are_dropped(self, bad):
@@ -87,6 +88,20 @@ class TestWhatGetsIn:
     def test_repeats_are_dropped(self):
         assert core.usable_questions([raw()], ["what is  a LIMIT?"]) == []
         assert len(core.usable_questions([raw(), raw("What is a  limit?")], [])) == 1
+
+    def test_near_copies_are_dropped(self):
+        # Seen in the trial run: the second hands over the first one's answer.
+        mill = ("A factory has two machines. Machine X makes 60% of items with a 4% defect rate and "
+                "Machine Y makes 40% with a 7% defect rate. ")
+        asks, gives = mill + "What is the total probability of a defect?", (
+            mill + "The total probability of a defect is 0.052. What is the probability a defect came from Machine Y?")
+        assert [q["prompt"] for q in core.usable_questions([raw(asks), raw(gives)], [])] == [asks]
+        assert core.usable_questions([raw(gives)], [asks]) == []
+
+    def test_different_questions_on_one_topic_are_kept(self):
+        prompts = ["What is the derivative of $x^5$?", "What does the derivative tell us about a curve?",
+                   "Which rule gives the derivative of a power of $x$?", "Where is the slope of $y = x^2$ equal to 6?"]
+        assert len(core.usable_questions([raw(p) for p in prompts], [])) == 4
 
     @pytest.mark.parametrize("sent", [r"$\frac{1}{2} \times 3 \neq \theta$", r"$\\frac{1}{2} \\times 3 \\neq \\theta$"])
     def test_maths_survives_however_the_model_escapes_it(self, sent):

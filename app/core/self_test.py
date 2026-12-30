@@ -32,13 +32,20 @@ Rules:
   writing the options. The instructor reads it to check the answer.
 - Exactly four different options, exactly one of them correct.
   "correct_answer" copies the full text of the correct option exactly.
-- The wrong options are plausible mistakes, similar in length and style to the
-  right one, and definitely wrong.
+- The wrong options are plausible mistakes and definitely wrong, even to an
+  expert reading the question another way.
+- Keep options short, and put reasons in "explanation", not in the right option.
+  The right option must not stand out by its length or detail.
 - The options are shuffled later. Never refer to an option by letter or
   position, and never write "all of the above" or "none of the above".
 - Each question stands on its own: never mention "the text", "the passage",
-  "the slide" or a figure the student cannot see.
-- Do not repeat or reword a question from ALREADY WRITTEN. Test another idea.
+  "the slide", "the reference material" or a figure the student cannot see.
+- Do not repeat or reword a question from ALREADY WRITTEN. Test another idea, or
+  the same idea with a new function, new numbers and a new situation.
+- Students see these questions together, so none may give away another's answer.
+  Never write a pair where one asks for a value and the next supplies it.
+- Work out every number and condition you state in a question. They must be
+  true, agree with each other, and not already settle the answer.
 - Write mathematics as LaTeX inside $...$, with every backslash doubled as JSON
   requires: "$\\frac{1}{2}$".
 
@@ -59,6 +66,13 @@ _ESCAPES = re.compile(
 )
 # These stop making sense once the options are shuffled.
 _POSITIONAL = re.compile(r"\bof (?:the )?(?:above|below|these)\b", re.I)
+_UNSEEN = re.compile(r"\breference material\b", re.I)
+# Told not to, the model still writes a question twice, or one that states the
+# answer to another. Both reuse most of the wording and numbers.
+# ponytail: word overlap, measured on four real banks; the same idea in fresh
+# words gets through, so the instructor's read is still needed.
+_TOO_ALIKE = 0.8
+_SPARE = 3  # extra questions asked for, to cover the ones dropped
 
 
 def keep_latex(reply: str) -> str:
@@ -67,8 +81,12 @@ def keep_latex(reply: str) -> str:
     return _ESCAPES.sub(lambda m: m.group(1) or r"\\", reply)
 
 
-def _same(text: str) -> str:
-    return " ".join(text.split()).casefold()
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", text.casefold()))
+
+
+def _alike(a: set[str], b: set[str]) -> bool:
+    return a == b or len(a & b) >= _TOO_ALIKE * max(min(len(a), len(b)), 1)
 
 
 def next_gap(counts: dict[str, int]) -> tuple[str, int] | None:
@@ -119,7 +137,7 @@ def usable_questions(raw: list, existing_prompts: list[str]) -> list[dict]:
     """The questions worth keeping, options shuffled, repeats dropped."""
     from app.ai.rag.modes_sessions.service import shuffle_mcq
 
-    seen = {_same(p) for p in existing_prompts}
+    seen = [_words(p) for p in existing_prompts]
     kept = []
     for item in raw if isinstance(raw, list) else []:
         if not isinstance(item, dict):
@@ -127,12 +145,13 @@ def usable_questions(raw: list, existing_prompts: list[str]) -> list[dict]:
         prompt = str(item.get("question") or "").strip()
         keyed = shuffle_mcq({"options": item.get("options"),
                              "correct_answer": str(item.get("correct_answer") or "")})
-        if not prompt or _same(prompt) in seen or not keyed:
+        words = _words(prompt)
+        if not prompt or not keyed or _UNSEEN.search(prompt) or any(_alike(words, s) for s in seen):
             continue
         options = list(keyed["options"].values())
         if not answerable(options, keyed["correct_answer"]) or any(map(_POSITIONAL.search, options)):
             continue
-        seen.add(_same(prompt))
+        seen.append(words)
         kept.append({
             "prompt": prompt, "options": options, "correct_answer": keyed["correct_answer"],
             "explanation": str(item.get("explanation") or "").strip(),
@@ -171,7 +190,7 @@ async def write_questions(module: dict, level: str, count: int, passages: list[s
     from app.ai.rag.modes_sessions.service import safe_parse_json_with_retry
 
     prompt = (
-        f"Module: {module['title']}\nLevel: {level}\nWrite {count} questions.\n\n"
+        f"Module: {module['title']}\nLevel: {level}\nWrite {count + _SPARE} questions.\n\n"
         "REFERENCE MATERIAL:\n" + "\n\n".join(passages)
         + "\n\nALREADY WRITTEN:\n" + ("\n".join(f"- {p}" for p in existing_prompts) or "(none)")
     )
