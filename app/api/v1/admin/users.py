@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -9,7 +11,11 @@ from pydantic import BaseModel, EmailStr, Field
 
 from app.core import audit
 from app.core.auth import admin_guard, require_mfa_if_enrolled
+from app.core.enrolment import generate_invite_code
+from app.core.participants import participant_address, participant_id
 from app.db.supabase import get_supabase
+
+logger = logging.getLogger(__name__)
 
 # Characters that have special meaning in PostgREST filter strings.
 # Stripping them prevents filter-injection through the search parameter.
@@ -53,6 +59,12 @@ class UserCreatePayload(BaseModel):
     university_name: str = Field("", max_length=200)
     region: str = Field("", max_length=100)
     country: str = Field("", max_length=100)
+
+
+class ParticipantsPayload(BaseModel):
+    course_id: str
+    prefix: str = Field(..., pattern=r"^[A-Za-z]{1,6}$")
+    count: int = Field(..., ge=1, le=50)
 
 
 class UserUpdatePayload(BaseModel):
@@ -210,41 +222,110 @@ def create_user(
         "region": payload.region.strip(),
         "country": payload.country.strip(),
     }
+    user_id = _create_sign_in(sb, payload.email, payload.password, profile)
+    _save_profile(sb, user_id, {**profile, "email": payload.email, "role": payload.role})
+
+    # Same as signup: a class list imported before this account existed has
+    # invitations waiting on the address.
     try:
-        created = sb.auth.admin.create_user({
-            "email": payload.email,
-            "password": payload.password,
+        sb.rpc("accept_enrolment_invitations", {"p_user_id": user_id, "p_email": payload.email}).execute()
+    except Exception:  # noqa: BLE001 — sql/013 may not be applied
+        pass
+
+    audit.record(
+        actor=user, action="user.create", resource_type="user", resource_id=user_id,
+        new_values={"email": payload.email, "role": payload.role}, request=request,
+    )
+    return {"status": "ok", "user_id": user_id, "email": payload.email, "role": payload.role}
+
+
+def _create_sign_in(sb, email: str, password: str, profile: dict) -> str:
+    try:
+        return sb.auth.admin.create_user({
+            "email": email,
+            "password": password,
             # The super admin vouches for the address; no confirmation email.
             "email_confirm": True,
             "user_metadata": {"first_name": profile["first_name"], "last_name": profile["last_name"]},
-        }).user
+        }).user.id
     except Exception as exc:  # noqa: BLE001
         message = str(exc).lower()
         if "already" in message or "registered" in message or "exists" in message:
             raise HTTPException(status_code=409, detail="An account with this email already exists")
         raise HTTPException(status_code=400, detail="Could not create the account") from exc
 
-    row = {**profile, "email": payload.email, "role": payload.role}
+
+def _save_profile(sb, user_id: str, row: dict) -> None:
     # The auth trigger normally creates the profile row; fill it in. Without
     # the trigger, insert it — users requires an active avatar, which signup
     # otherwise assigns on first sign-in.
-    if not sb.table("users").update(row).eq("id", created.id).execute().data:
+    if not sb.table("users").update(row).eq("id", user_id).execute().data:
         bundles = sb.table("avatar_voice_bundles").select("avatar_id, is_active").execute().data or []
         avatar = next((b["avatar_id"] for b in bundles if b.get("is_active")), None)
-        sb.table("users").insert({**row, "id": created.id, "avatar_id": avatar}).execute()
+        sb.table("users").insert({**row, "id": user_id, "avatar_id": avatar}).execute()
 
-    # Same as signup: a class list imported before this account existed has
-    # invitations waiting on the address.
-    try:
-        sb.rpc("accept_enrolment_invitations", {"p_user_id": created.id, "p_email": payload.email}).execute()
-    except Exception:  # noqa: BLE001 — sql/013 may not be applied
-        pass
 
+@router.post("/participants")
+def create_participants(
+    payload: ParticipantsPayload,
+    request: Request,
+    user=Depends(admin_guard),
+    _mfa=Depends(require_mfa_if_enrolled),
+):
+    """Issue Participant IDs on a course. The reply is the only place the
+    passwords ever appear; a lost one is reset like any other account's."""
+    _require_super_admin(user, "create participants")
+    sb = get_supabase()
+    if not sb.table("courses").select("id").eq("id", payload.course_id).limit(1).execute().data:
+        raise HTTPException(status_code=404, detail="Course not found")
+
+    prefix = payload.prefix.upper()
+    # Deleted accounts count too, so an ID never comes to mean a second person.
+    # Newest first: the highest number is always among the latest.
+    rows = (sb.table("users").select("email").like("email", participant_address(prefix + "%"))
+            .order("created_at", desc=True).limit(1000).execute().data or [])
+    taken = [int(pid[len(prefix):]) for r in rows
+             if (pid := participant_id(r["email"])) and pid.rstrip("0123456789") == prefix]
+    first = max(taken, default=0) + 1
+    if first + payload.count - 1 > 9999:
+        raise HTTPException(status_code=400, detail=f"Not enough numbers left for {prefix}. Use another prefix.")
+
+    # A few at a time: fifty in a row could outlast the browser's patience, and
+    # the passwords would be lost with the reply.
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        made = list(pool.map(lambda n: _create_participant(f"{prefix}{n:03d}", payload.course_id),
+                             range(first, first + payload.count)))
+    created = [m for m in made if m["password"]]
+    failed = [m["participant_id"] for m in made if not m["password"]]
     audit.record(
-        actor=user, action="user.create", resource_type="user", resource_id=created.id,
-        new_values={"email": payload.email, "role": payload.role}, request=request,
+        actor=user, action="participants.create", resource_type="course", resource_id=payload.course_id,
+        course_id=payload.course_id,
+        new_values={"participant_ids": [c["participant_id"] for c in created], "failed": failed}, request=request,
     )
-    return {"status": "ok", "user_id": created.id, "email": payload.email, "role": payload.role}
+    return {"created": created, "failed": failed}
+
+
+def _create_participant(pid: str, course_id: str) -> dict:
+    """One enrolled account, or, with ``password`` None, nothing left behind."""
+    sb = get_supabase()  # one client per thread
+    password = generate_invite_code(10)
+    profile = {"first_name": pid, "last_name": "", "university_name": "", "region": "", "country": ""}
+    try:
+        user_id = _create_sign_in(sb, participant_address(pid), password, profile)
+    except HTTPException as exc:
+        logger.warning("Participant %s not created: %s", pid, exc.detail)
+        return {"participant_id": pid, "password": None}
+    try:
+        _save_profile(sb, user_id, {**profile, "email": participant_address(pid), "role": "user"})
+        sb.table("enrolments").insert({"course_id": course_id, "student_id": user_id, "status": "active"}).execute()
+    except Exception:  # noqa: BLE001
+        logger.exception("Participant %s could not be enrolled; removing the account", pid)
+        try:
+            sb.auth.admin.delete_user(user_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Participant %s could not be removed either", pid)
+        password = None
+    return {"participant_id": pid, "password": password}
 
 
 @router.patch("/{user_id}")

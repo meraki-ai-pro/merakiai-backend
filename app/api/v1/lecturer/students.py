@@ -145,7 +145,7 @@ def list_students(course_id: str, status: str | None = None, user=Depends(lectur
         sb.table("users").select("id, email, first_name, last_name, university_name")
         .in_("id", ids).execute().data or []
     )
-    by_id = {p["id"]: p for p in profiles}
+    by_id = {p["id"]: display_profile(p) for p in profiles}
 
     return {
         "students": [

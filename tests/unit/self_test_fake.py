@@ -1,6 +1,7 @@
 """An in-memory stand-in for the few PostgREST calls Self-Test makes."""
 
 import itertools
+from fnmatch import fnmatchcase
 
 
 UNIQUE = {"self_test_attempts": ("module_id", "student_id"), "self_test_sets": ("attempt_id", "set_no")}
@@ -34,6 +35,7 @@ class _Query:
     def gte(self, column, value): self.wheres.append(lambda r: (r.get(column) or "") >= value); return self
     def lt(self, column, value): self.wheres.append(lambda r: r.get(column) is not None and r[column] < value); return self
     def range(self, first, last): self.window = slice(first, last + 1); return self
+    def like(self, column, pattern): self.wheres.append(lambda r: fnmatchcase(r.get(column) or "", pattern.replace("%", "*"))); return self
     def in_(self, column, values): self.wheres.append(lambda r: r.get(column) in values); return self
     def is_(self, column, _null): self.wheres.append(lambda r: r.get(column) is None); return self
 

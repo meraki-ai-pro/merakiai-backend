@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.auth import assert_course_owner, lecturer_guard
+from app.core.participants import display_profile
 from app.db.supabase import get_supabase
 
 logger = logging.getLogger(__name__)
@@ -422,7 +423,7 @@ def mastery_breakdown(course_id: str, user=Depends(lecturer_guard)):
             .in_("id", student_ids).execute().data or [],
             [],
         )
-        profiles = {p["id"]: p for p in found}
+        profiles = {p["id"]: display_profile(p) for p in found}
 
     per_topic: dict[str, list[dict]] = {}
     per_student: dict[str, list[dict]] = {}
@@ -549,7 +550,7 @@ def _people(sb, student_ids: list[str]) -> dict[str, dict]:
         .in_("id", student_ids).execute().data or [],
         [],
     ) if student_ids else []
-    by_id = {p["id"]: p for p in found}
+    by_id = {p["id"]: display_profile(p) for p in found}
     out = {}
     for sid in student_ids:
         p = by_id.get(sid, {})
@@ -669,8 +670,8 @@ def _profile(sb, course_id: str, student_id: str, enrolment: dict) -> dict:
         [],
     )
     return {
-        "email": user.get("email"),
-        "university": user.get("university_name"),
+        "email": display_profile(user).get("email"),
+        "university": user.get("university_name") or None,
         "location": ", ".join(x for x in (user.get("region"), user.get("country")) if x) or None,
         "joined_meraki": user.get("created_at"),
         "enrolment_status": enrolment.get("status"),

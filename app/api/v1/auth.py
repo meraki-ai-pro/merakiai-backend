@@ -11,11 +11,13 @@ from app.core.auth import (
     require_mfa_for_password_change,
     security,
 )
+from app.core.participants import participant_address, participant_id
 from app.core.rate_limit import enforce_rate_limit, rate_limit
 from app.db.supabase import get_supabase, get_supabase_anon
 from app.models.models import (
     ForgotPasswordPayload,
     LoginPayload,
+    ParticipantLoginPayload,
     ResetPasswordPayload,
     SignUpPayload,
     UpdatePasswordPayload,
@@ -182,25 +184,44 @@ def login(
         rate_limit(max_calls=_AUTH_SHARED_IP_CALLS_PER_MINUTE, window_seconds=60)
     ),
 ):
+    return _password_login(payload.email, payload.password, payload.captcha_token, "Invalid email or password.")
+
+
+@router.post("/participant-login")
+def participant_login(
+    payload: ParticipantLoginPayload,
+    _rl=Depends(
+        rate_limit(max_calls=_AUTH_SHARED_IP_CALLS_PER_MINUTE, window_seconds=60)
+    ),
+):
+    """Sign in with a Participant ID in place of an email address."""
+    wrong = "Incorrect Participant ID or password."
+    address = participant_address(payload.participant_id)
+    if not participant_id(address):
+        raise HTTPException(status_code=401, detail=wrong)
+    return _password_login(address, payload.password, payload.captcha_token, wrong)
+
+
+def _password_login(email: str, password: str, captcha_token: str | None, wrong: str) -> dict:
     from app.core.analytics import log_login
 
     enforce_rate_limit(
         scope="auth:login:account",
-        identifier=payload.email.strip().lower(),
+        identifier=email.strip().lower(),
         max_calls=_LOGIN_ACCOUNT_CALLS_PER_MINUTE,
         window_seconds=60,
     )
 
     try:
         res = get_supabase_anon().auth.sign_in_with_password({
-            "email": payload.email,
-            "password": payload.password,
-            "options": {"captcha_token": payload.captcha_token},
+            "email": email,
+            "password": password,
+            "options": {"captcha_token": captcha_token},
         })
     except Exception as e:
-        logger.warning("Login failed for account=%s: %s", _email_tag(payload.email), e)
+        logger.warning("Login failed for account=%s: %s", _email_tag(email), e)
         _raise_if_captcha(e)
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
+        raise HTTPException(status_code=401, detail=wrong)
 
     try:
         log_login(str(res.user.id))

@@ -62,6 +62,13 @@ class LoginPayload(BaseModel):
     captcha_token: str | None = Field(None, max_length=4096)
 
 
+class ParticipantLoginPayload(BaseModel):
+    # Not checked here: a malformed ID must read exactly like a wrong password.
+    participant_id: str = Field(..., max_length=50)
+    password: str = Field(..., min_length=1, max_length=128)
+    captcha_token: str | None = Field(None, max_length=4096)
+
+
 class ForgotPasswordPayload(BaseModel):
     email: EmailStr
     redirect_to: AnyHttpUrl | None = None  # must be a valid URL; origin checked against ALLOWED_ORIGINS in route
