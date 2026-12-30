@@ -69,9 +69,12 @@ _POSITIONAL = re.compile(r"\bof (?:the )?(?:above|below|these)\b", re.I)
 _UNSEEN = re.compile(r"\breference material\b", re.I)
 # Told not to, the model still writes a question twice, or one that states the
 # answer to another. Both reuse most of the wording and numbers.
-# ponytail: word overlap, measured on four real banks; the same idea in fresh
-# words gets through, so the instructor's read is still needed.
+# Short questions share most of their words by nature ("sample mean", "sample
+# variance"), so those are dropped only when they are the same.
+# ponytail: word overlap, measured on real banks; the same idea in fresh words
+# gets through, so the instructor's read is still needed.
 _TOO_ALIKE = 0.8
+_LONG = 15  # different words
 _SPARE = 3  # extra questions asked for, to cover the ones dropped
 
 
@@ -85,8 +88,17 @@ def _words(text: str) -> set[str]:
     return set(re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", text.casefold()))
 
 
-def _alike(a: set[str], b: set[str]) -> bool:
-    return a == b or len(a & b) >= _TOO_ALIKE * max(min(len(a), len(b)), 1)
+def repeats(prompt: str, others: list[str]) -> bool:
+    """Whether a question is the same as, or a near-copy of, one of the others."""
+    words = _words(prompt)
+    for other in others:
+        if " ".join(prompt.split()).casefold() == " ".join(other.split()).casefold():
+            return True
+        theirs = _words(other)
+        shorter = min(len(words), len(theirs))
+        if shorter >= _LONG and len(words & theirs) >= _TOO_ALIKE * shorter:
+            return True
+    return False
 
 
 def next_gap(counts: dict[str, int]) -> tuple[str, int] | None:
@@ -108,7 +120,7 @@ def pick_set(bank: list[dict], level: str, used: set[str]) -> list[dict]:
     """The next five at this level, in bank order, so that everyone on the same
     path through the levels answers the same questions."""
     unused = [q for q in bank if q["difficulty"] == level and q["id"] not in used]
-    return sorted(unused, key=lambda q: q["position"])[:SET_SIZE]
+    return sorted(unused, key=lambda q: (q["position"], q["id"]))[:SET_SIZE]
 
 
 def mark(questions: list[dict], answers: list[dict]) -> tuple[int, list[dict]]:
@@ -137,7 +149,7 @@ def usable_questions(raw: list, existing_prompts: list[str]) -> list[dict]:
     """The questions worth keeping, options shuffled, repeats dropped."""
     from app.ai.rag.modes_sessions.service import shuffle_mcq
 
-    seen = [_words(p) for p in existing_prompts]
+    seen = list(existing_prompts)
     kept = []
     for item in raw if isinstance(raw, list) else []:
         if not isinstance(item, dict):
@@ -145,13 +157,12 @@ def usable_questions(raw: list, existing_prompts: list[str]) -> list[dict]:
         prompt = str(item.get("question") or "").strip()
         keyed = shuffle_mcq({"options": item.get("options"),
                              "correct_answer": str(item.get("correct_answer") or "")})
-        words = _words(prompt)
-        if not prompt or not keyed or _UNSEEN.search(prompt) or any(_alike(words, s) for s in seen):
+        if not prompt or not keyed or _UNSEEN.search(prompt) or repeats(prompt, seen):
             continue
         options = list(keyed["options"].values())
         if not answerable(options, keyed["correct_answer"]) or any(map(_POSITIONAL.search, options)):
             continue
-        seen.append(words)
+        seen.append(prompt)
         kept.append({
             "prompt": prompt, "options": options, "correct_answer": keyed["correct_answer"],
             "explanation": str(item.get("explanation") or "").strip(),

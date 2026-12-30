@@ -7,6 +7,7 @@ it: everyone in the study must draw from the same set.
 from __future__ import annotations
 
 import logging
+import random
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -108,9 +109,12 @@ async def generate(course_id: str, module_id: str, request: Request, user=Depend
             detail="Add files to this module first. They must be published and finished processing.",
         )
     prompts = [q["prompt"] for q in bank["questions"]]
+    # The last few of a level can come back all repeats, and asking again about
+    # the same passages mostly repeats them. Try anywhere in the module.
+    where = len(prompts) if count == core.SET_SIZE else random.randrange(sum(core.NEEDED.values()))
     try:
         questions = await core.write_questions(
-            module, level, count, core.passage_window(passages, len(prompts)), prompts)
+            module, level, count, core.passage_window(passages, where), prompts)
     except Exception as exc:  # noqa: BLE001 — the model or its reply; the instructor retries either way
         # The type only: a parse error quotes the reply, answers included.
         logger.warning("Self-Test generation failed for module=%s: %s", module_id, type(exc).__name__)
@@ -120,6 +124,11 @@ async def generate(course_id: str, module_id: str, request: Request, user=Depend
 
     # Writing takes a while: it may have been opened, or added to, meanwhile.
     _, bank = _editable(user, course_id, module_id)
+    prompts = [q["prompt"] for q in bank["questions"]]
+    room = max(core.NEEDED[level] - bank["counts"][level], 0)
+    questions = [q for q in questions if not core.repeats(q["prompt"], prompts)][:room]
+    if not questions:  # another tab wrote them
+        return {**bank, "added": 0}
     last = max((q["position"] for q in bank["questions"] if q["difficulty"] == level), default=0)
     get_supabase().table("self_test_questions").insert([
         {**q, "module_id": module_id, "difficulty": level, "position": last + n}

@@ -221,6 +221,12 @@ def _password_login(email: str, password: str, captcha_token: str | None, wrong:
     except Exception as e:
         logger.warning("Login failed for account=%s: %s", _email_tag(email), e)
         _raise_if_captcha(e)
+        # A classroom signs in from one address, so this can be hit in earnest.
+        code = getattr(e, "status", None)
+        if code == 429:
+            raise HTTPException(status_code=429, detail="Too many people are signing in. Wait a minute and try again.") from e
+        if code == 0 or (code or 0) >= 500:  # 0: no reply at all
+            raise HTTPException(status_code=503, detail="Sign-in is not available right now. Try again in a minute.") from e
         raise HTTPException(status_code=401, detail=wrong)
 
     try:

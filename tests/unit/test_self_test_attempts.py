@@ -248,3 +248,4 @@ class TestWhoAndWhen:
         state = start()
         world.study = False
         assert submit(state)["set_score"] == 5
+        assert start()["set_no"] == 2  # and they can finish

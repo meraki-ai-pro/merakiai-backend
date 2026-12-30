@@ -101,7 +101,8 @@ def start(module_id: UUID, user=Depends(auth_guard)):
         raise HTTPException(status_code=404, detail="Module not found")
     module = found[0]
     enrolment = require_enrolment(user, module["course_id"], PARTICIPATING_STATUSES)
-    if not is_study_course(module["course_id"]):
+    # Turning study mode off stops new attempts, not one already under way.
+    if not is_study_course(module["course_id"]) and not _attempt(sb, module_id, user["id"]):
         raise HTTPException(status_code=404, detail="This course has no Self-Test.")
     if not enrolment:  # staff, whose answers would end up in the study data
         raise HTTPException(status_code=403, detail="Only enrolled students can take a Self-Test.")

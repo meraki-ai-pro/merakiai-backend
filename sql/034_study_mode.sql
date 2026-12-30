@@ -15,6 +15,10 @@
 
 BEGIN;
 
+-- Give up rather than hold up every page that reads courses. If this times
+-- out, nothing has changed: run the file again.
+SET LOCAL lock_timeout = '5s';
+
 ALTER TABLE public.courses
   ADD COLUMN IF NOT EXISTS study_mode boolean NOT NULL DEFAULT false;
 ALTER TABLE public.course_modules

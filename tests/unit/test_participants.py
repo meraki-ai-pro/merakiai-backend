@@ -25,7 +25,7 @@ def supabase(monkeypatch):
     def sign_in(credentials):
         seen.signins.append(credentials)
         if seen.error:
-            raise RuntimeError(seen.error)
+            raise seen.error if isinstance(seen.error, Exception) else RuntimeError(seen.error)
         return SimpleNamespace(
             user=SimpleNamespace(id="u1", email=credentials["email"], app_metadata={}, user_metadata={}),
             session=SimpleNamespace(access_token="at", refresh_token="rt", expires_in=3600))
@@ -61,6 +61,14 @@ class TestSignIn:
         with pytest.raises(HTTPException) as e:
             auth.login(LoginPayload(email="ama@ug.edu.gh", password="pw"), None)
         assert (e.value.status_code, e.value.detail) == (401, "Invalid email or password.")
+
+    @pytest.mark.parametrize("status,expected", [(429, 429), (0, 503), (502, 503), (400, 401)])
+    def test_a_busy_or_broken_service_is_not_a_wrong_password(self, supabase, status, expected):
+        supabase.error = RuntimeError("no")
+        supabase.error.status = status
+        with pytest.raises(HTTPException) as e:
+            sign_in()
+        assert e.value.status_code == expected and ("Incorrect" in e.value.detail) == (expected == 401)
 
     def test_a_failed_captcha_says_so(self, supabase):
         supabase.error = "captcha protection: request disallowed"

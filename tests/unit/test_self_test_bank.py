@@ -103,6 +103,16 @@ class TestWhatGetsIn:
                    "Which rule gives the derivative of a power of $x$?", "Where is the slope of $y = x^2$ equal to 6?"]
         assert len(core.usable_questions([raw(p) for p in prompts], [])) == 4
 
+    @pytest.mark.parametrize("one,other", [
+        ("What is the sample mean?", "What is the sample variance?"),
+        ("What is a Type I error?", "What is a Type II error?"),
+        ("What is the derivative of $x^3$?", "What is the derivative of $x^5$?"),
+        ("What is variance?", "A random variable $X$ has variance 4. What is the variance of $2X + 3$?"),
+        ("Simplify $a + b - c$.", "Simplify $a - b + c$."),
+    ])
+    def test_short_questions_need_only_differ(self, one, other):
+        assert len(core.usable_questions([raw(one), raw(other)], [])) == 2
+
     @pytest.mark.parametrize("sent", [r"$\frac{1}{2} \times 3 \neq \theta$", r"$\\frac{1}{2} \\times 3 \\neq \\theta$"])
     def test_maths_survives_however_the_model_escapes_it(self, sent):
         reply = '{"questions": [{"question": "Is ' + sent + ' true?\\nWhy?", "note": "a \\"quoted\\" word"}]}'
@@ -149,6 +159,19 @@ class TestGenerating:
         monkeypatch.setattr(claude, "generate_response", opened)
         refused(generate, 409)
         assert len(store.tables["self_test_questions"]) == 1
+
+    def test_two_tabs_do_not_overfill_a_level(self, use, monkeypatch):
+        store = use(bank(basic=23))
+        sent = json.dumps({"questions": [raw("Written by both?"), raw("Only here?"), raw("One too many?")]})
+
+        async def generate_while_the_other_tab_saves(**_k):
+            store.tables["self_test_questions"].append({**bank(basic=1)[0], "id": "x", "position": 24, "prompt": "Written by both?"})
+            return sent
+
+        monkeypatch.setattr(claude, "generate_response", generate_while_the_other_tab_saves)
+        out = generate()
+        assert out["added"] == 1 and out["counts"]["basic"] == 25
+        assert [q["prompt"] for q in out["questions"]].count("Written by both?") == 1
 
     def test_later_batches_read_other_passages(self):
         passages = [f"p{n}" for n in range(20)]
