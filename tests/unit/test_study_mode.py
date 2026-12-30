@@ -76,6 +76,32 @@ class TestReviewOnAStudyCourse:
         assert en.is_study_course("c") is False
         en.require_mode_enabled("c", mode)
 
+    def test_a_database_fault_is_not_read_as_no(self, use):
+        use(fail={"study_mode": RuntimeError("connection lost")})
+        refused(lambda: en.require_mode_enabled("c", "review"), 503)
+
+    def test_a_review_already_open_stops_too(self, use, monkeypatch):
+        import asyncio
+
+        from app.ai.rag.modes_sessions import router as modes
+
+        use({"study_mode": True})
+        monkeypatch.setattr(modes, "get_user_client", lambda _: None)
+        monkeypatch.setattr(modes, "_ensure_mode_session_ownership",
+                            lambda *_: {"session_id": "s", "mode": "review"})
+        monkeypatch.setattr(modes, "_ensure_chat_session_ownership", lambda *_: "c")
+        monkeypatch.setattr(modes, "require_enrolment", lambda *_: None)
+        refused(lambda: asyncio.run(modes.mode_session_turn(
+            "m", modes.ModeSessionTurnRequest(message="B"), {"id": "u", "token": "t"})), 403)
+
+    def test_the_socket_makes_the_same_check(self):
+        import inspect
+
+        from app.api.v1.ws import router as ws
+
+        turn = inspect.getsource(ws).split('elif msg_type == "mode_session_turn"')[1]
+        assert turn.index("refuse_review_on_study_course") < turn.index("process_mode_session_turn_task.apply_async")
+
     def test_the_browser_is_told(self, use, monkeypatch):
         use({"study_mode": True})
         monkeypatch.setattr(sessions, "require_enrolment", lambda *_: None)

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from app.core.auth import auth_guard
 from app.core.enrolment import (
     PARTICIPATING_STATUSES,
+    refuse_review_on_study_course,
     require_enrolment,
     require_mode_enabled,
 )
@@ -186,6 +187,7 @@ async def mode_session_turn(
     # finish it rather than losing their progress at the last question.
     course_id = _ensure_chat_session_ownership(supabase, session_id, user["id"])
     require_enrolment(user, course_id)
+    refuse_review_on_study_course(course_id)
 
     mode = ms["mode"]
     stype = ms["session_type"]

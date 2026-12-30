@@ -154,17 +154,33 @@ def _status_message(current: str) -> str:
 def is_study_course(course_id: str) -> bool:
     """Whether the course offers Self-Test instead of Review (sql/034).
 
-    Its own query, so a database without the column loses nothing else.
+    Its own query, so a database without the column loses nothing else. Any
+    other failure is a 503: guessing "no" would let Review into the study data.
     """
     try:
         rows = (
             get_supabase().table("courses").select("study_mode")
             .eq("id", course_id).execute().data
         )
-    except Exception as exc:  # noqa: BLE001 — sql/034 not applied: no course is one
-        logger.debug("study_mode unavailable for course=%s: %s", course_id, exc)
-        return False
+    except Exception as exc:
+        if "does not exist" in str(exc):  # sql/034 not applied: no course is one
+            return False
+        logger.warning("study_mode lookup failed for course=%s: %s", course_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not check this course. Please try again.",
+        ) from exc
     return bool(rows and rows[0].get("study_mode"))
+
+
+def refuse_review_on_study_course(course_id: str) -> None:
+    """Checked on every turn as well as at the start: a Review session may have
+    been open when the instructor turned study mode on."""
+    if is_study_course(course_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This course uses Self-Test instead of Review.",
+        )
 
 
 def require_mode_enabled(course_id: str, mode: str) -> None:
@@ -179,11 +195,8 @@ def require_mode_enabled(course_id: str, mode: str) -> None:
     student out of Application mode mid-pilot.
     """
     mode = (mode or "").lower().strip()
-    if mode in ("review", "application") and is_study_course(course_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This course uses Self-Test instead of Review.",
-        )
+    if mode in ("review", "application"):
+        refuse_review_on_study_course(course_id)
     if mode != "application":
         return
 

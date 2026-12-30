@@ -12,7 +12,12 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from app.core import assignments
 from app.core.auth import _validate_token
-from app.core.enrolment import PARTICIPATING_STATUSES, require_enrolment, require_mode_enabled
+from app.core.enrolment import (
+    PARTICIPATING_STATUSES,
+    refuse_review_on_study_course,
+    require_enrolment,
+    require_mode_enabled,
+)
 from app.core.websocket_manager import manager
 from app.core import analytics
 from app.db.supabase import get_user_client, get_async_supabase
@@ -359,6 +364,16 @@ async def websocket_endpoint(
                 # Defence-in-depth: RLS already filters by owner; double-check here.
                 if ms["user_id"] != user_id:
                     await websocket.send_json({"error": "Not allowed"})
+                    continue
+
+                # The mode session's own course: it need not be this socket's.
+                try:
+                    await asyncio.to_thread(
+                        refuse_review_on_study_course,
+                        await _session_course_id(ms["session_id"], user_id) or course_id,
+                    )
+                except HTTPException as exc:
+                    await websocket.send_json({"error": str(exc.detail)})
                     continue
 
                 if not state:
