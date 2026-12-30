@@ -362,16 +362,14 @@ async def websocket_endpoint(
                     continue
 
                 # Defence-in-depth: RLS already filters by owner; double-check here.
-                if ms["user_id"] != user_id:
+                # It must also belong to this socket's session: the enrolment,
+                # activity-lock and study checks were all made for that course.
+                if ms["user_id"] != user_id or str(ms["session_id"]) != str(session_id):
                     await websocket.send_json({"error": "Not allowed"})
                     continue
 
-                # The mode session's own course: it need not be this socket's.
                 try:
-                    await asyncio.to_thread(
-                        refuse_review_on_study_course,
-                        await _session_course_id(ms["session_id"], user_id) or course_id,
-                    )
+                    await asyncio.to_thread(refuse_review_on_study_course, course_id)
                 except HTTPException as exc:
                     await websocket.send_json({"error": str(exc.detail)})
                     continue

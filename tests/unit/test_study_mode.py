@@ -100,7 +100,9 @@ class TestReviewOnAStudyCourse:
         from app.api.v1.ws import router as ws
 
         turn = inspect.getsource(ws).split('elif msg_type == "mode_session_turn"')[1]
-        assert turn.index("refuse_review_on_study_course") < turn.index("process_mode_session_turn_task.apply_async")
+        queued = turn.index("process_mode_session_turn_task.apply_async")
+        # Only this socket's own session, whose course the checks were made for.
+        assert turn.index('ms["session_id"]) != str(session_id)') < turn.index("refuse_review_on_study_course") < queued
 
     def test_the_browser_is_told(self, use, monkeypatch):
         use({"study_mode": True})
