@@ -37,7 +37,9 @@ jobs:
       - name: Audit application dependencies
         run: |
           python -m pip install pip-audit==2.10.1
-          python -m pip_audit --progress-spinner off --requirement requirements.lock.txt
+          # CVE-2026-137940: a crash in Pillow's ImageMath, which nothing here uses.
+          # No fixed Pillow exists yet (2026-12-31). Remove this once one does.
+          python -m pip_audit --progress-spinner off --requirement requirements.lock.txt --ignore-vuln CVE-2026-137940
 
   container-build:
     runs-on: ubuntu-latest
